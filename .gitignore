@@ -1,0 +1,49 @@
+# build
+/out/
+/build/
+*.zip
+*.pdb
+*.exe
+*.obj
+*.o
+*.nro
+*.nso
+*.nacp
+*.elf
+*.map
+
+# recompiled code, derived from the game (a folder or a link)
+/generated
+
+# user's own game files
+/assets/
+
+# runtime files
+settings.toml
+/logs/
+/hdd/
+/CrashDumps/
+
+# editors
+.vs/
+.vscode/
+.idea/
+
+# Local temporary folder
+.local
+
+# Python tool caches
+__pycache__/
+sdk
+
+# SD card staging (holds links to the game files)
+/dist/sdcard/
+
+# derived from the game: the disc image, code dumps, the recompiler configs switch/symbols.sh writes from the XBEs
+*.iso
+*.xbe
+blob.bin
+/config/*.toml
+*.log
+*.tga
+
