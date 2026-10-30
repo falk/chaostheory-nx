@@ -3,6 +3,9 @@
 // registers (svcGetThreadContext3) and the return addresses of a few frames (the x29 chain, while the thread is still
 // paused), lets it run again and counts the sample against the function holding each address. CT_PROF=2 samples
 // every guest thread; CT_PROF_HZ sets the rate (default 1000).
+// CT_PROF_STACK_FRAMES=128 walks deeper stacks for recursion/depth investigation
+// under Ryubing or on hardware (default 12, maximum 256). Depths are sampled,
+// not exact call counts; capped walks are reported rather than called complete.
 //
 // Frames: the D3D device's swap count marks the end of each frame. Per frame the profiler takes the wall time and the
 // game thread's CPU time (svcGetInfo ThreadTickCount); every 10 s their percentiles go to the log with each guest
@@ -10,7 +13,8 @@
 //
 // Function names come from sdmc:/switch/chaostheory/chaostheory.sym (switch/tools/prof_sym.py, made from chaostheory.elf of the same
 // build); without it, or for another build, the counts are by raw text offset. Every 10 s the top functions of the
-// last 10 s by self and by inclusive samples go to the log, followed by the whole-run histograms.
+// last 10 s by self and by inclusive samples go to the log. Whole-run raw PC histograms are exported every
+// CT_PROF_DUMP_SECONDS (default 60, minimum 10): dumping thousands of PCs every 10 s creates large sampling gaps.
 // switch/tools/prof_report.py names the offsets offline using the matching ELF; no SD writes.
 #include <switch.h>
 
@@ -35,7 +39,8 @@ extern "C" char** __system_argv;
 
 namespace {
 
-constexpr int kFrames = 12;  // return addresses walked per sample
+constexpr int kFrames = 256;  // storage bound, not the default work per sample
+int g_stack_frames = 12;
 constexpr uint32_t kSwapCount = SYM(D3D_Device) + XDK_CDevice_SwapCount;
 constexpr uint32_t kNone = 0xFFFFFFFFu;
 
@@ -122,6 +127,10 @@ struct Target {
     Handle handle;
     uint64_t stack_lo = 0, stack_hi = 0;
     Counts total, window, frame;  // the whole run, the last 10 s, the current frame (game thread)
+    uint64_t depth_samples = 0, depth_sum = 0, depth_capped = 0, max_stack_bytes = 0;
+    uint32_t max_depth = 0;
+    uint64_t attempts = 0, pause_failures = 0, context_failures = 0, resume_failures = 0;
+    uint64_t pauses = 0, pause_ticks = 0, max_pause_ticks = 0;
 };
 
 void StackOf(Target& t, uint64_t sp) {
@@ -143,7 +152,9 @@ void Count(Counts& c, uint32_t pc, uint32_t self, const uint32_t* funcs, int n) 
 
 // one sample of a thread: registers and return addresses while it is paused, counted after it runs again
 bool Sample(Target& t, bool per_frame) {
-    if (R_FAILED(svcSetThreadActivity(t.handle, ThreadActivity_Paused))) return false;
+    ++t.attempts;
+    const uint64_t pause_start = armGetSystemTick();
+    if (R_FAILED(svcSetThreadActivity(t.handle, ThreadActivity_Paused))) { ++t.pause_failures; return false; }
     ThreadContext ctx;
     Result rc = svcGetThreadContext3(&ctx, t.handle);
     uint64_t addrs[kFrames + 2];
@@ -154,15 +165,33 @@ bool Sample(Target& t, bool per_frame) {
         uint64_t fp = ctx.fp;
         uint64_t lo = t.stack_lo, hi = t.stack_hi;
         if (!(ctx.sp >= lo && ctx.sp < hi)) lo = hi = 0;  // the bounds are looked up again below, after the resume
-        for (int i = 0; i < kFrames && fp >= lo && fp + 16 <= hi && (fp & 7) == 0; i++) {
+        int walked = 0;
+        for (; walked < g_stack_frames && fp >= lo && fp + 16 <= hi && (fp & 7) == 0; walked++) {
             const uint64_t* rec = reinterpret_cast<const uint64_t*>(fp);
             addrs[n++] = rec[1];
-            if (rec[0] <= fp) break;
+            if (rec[0] <= fp) {
+                ++walked;
+                fp = 0;
+                break;
+            }
             fp = rec[0];
         }
+        if (lo && hi) {
+            ++t.depth_samples;
+            t.depth_sum += uint32_t(walked);
+            t.max_depth = std::max(t.max_depth, uint32_t(walked));
+            if (walked == g_stack_frames && fp >= lo && fp + 16 <= hi && (fp & 7) == 0) ++t.depth_capped;
+            t.max_stack_bytes = std::max(t.max_stack_bytes, hi - ctx.sp);
+        }
     }
-    svcSetThreadActivity(t.handle, ThreadActivity_Runnable);
-    if (R_FAILED(rc)) return false;
+    const Result resumed = svcSetThreadActivity(t.handle, ThreadActivity_Runnable);
+    const uint64_t pause_ticks = armGetSystemTick() - pause_start;
+    ++t.pauses;
+    t.pause_ticks += pause_ticks;
+    t.max_pause_ticks = std::max(t.max_pause_ticks, pause_ticks);
+    if (R_FAILED(resumed)) ++t.resume_failures;
+    if (R_FAILED(rc)) { ++t.context_failures; return false; }
+    if (R_FAILED(resumed)) return false;
     StackOf(t, ctx.sp);
     uint32_t pc = Off(addrs[0]);
     uint32_t self = FuncOf(pc);
@@ -193,6 +222,11 @@ void Top(const char* what, const Map& m, uint64_t total, int count) {
 void WriteTable(std::vector<Target>& targets) {
     for (Target& t : targets) {
         if (!t.total.samples) continue;
+        if (t.depth_samples)
+            LOGI("prof: thread %X sampled frame-chain depth avg %.1f max %u, capped %llu/%llu at %d frames, "
+                 "native stack high-water %llu bytes", t.id, double(t.depth_sum) / double(t.depth_samples),
+                 t.max_depth, (unsigned long long)t.depth_capped, (unsigned long long)t.depth_samples,
+                 g_stack_frames, (unsigned long long)t.max_stack_bytes);
         LOGI("profdata: T %X %llu", t.id, (unsigned long long)t.total.samples);
         auto stream = [](char kind, const Map& values) {
             char line[512];
@@ -212,9 +246,17 @@ void WriteTable(std::vector<Target>& targets) {
     }
 }
 
-uint64_t ThreadTicks(Handle h) {
+struct CpuMark {
+    uint64_t wall = 0, ticks = 0;
+    bool valid = false;
+};
+
+CpuMark MeasureCpu(Handle h) {
     u64 v = 0;
-    return R_SUCCEEDED(svcGetInfo(&v, InfoType_ThreadTickCount, h, UINT64_MAX)) ? v : 0;
+    const uint64_t before = armGetSystemTick();
+    const bool valid = R_SUCCEEDED(svcGetInfo(&v, InfoType_ThreadTickCount, h, UINT64_MAX));
+    const uint64_t after = armGetSystemTick();
+    return {before + (after - before) / 2, v, valid};
 }
 
 float Pct(std::vector<float>& v, double p) {
@@ -226,6 +268,8 @@ float Pct(std::vector<float>& v, double p) {
 struct Frames {
     uint32_t last_swap = 0;
     uint64_t last_tick = 0, last_cpu = 0;
+    bool last_cpu_valid = false;
+    uint64_t observed_frames = 0, merged_segments = 0, merged_frames = 0, invalid_intervals = 0;
     std::vector<float> wall, cpu;
     int slow_logged = 0;
 };
@@ -238,8 +282,12 @@ void Run(void*) {
     const bool all = *mode == '2';
     const char* hz_env = std::getenv("CT_PROF_HZ");
     const int hz = hz_env ? std::max(50, std::min(4000, std::atoi(hz_env))) : 1000;
+    const char* stack_env = std::getenv("CT_PROF_STACK_FRAMES");
+    if (stack_env) g_stack_frames = std::max(1, std::min(kFrames, std::atoi(stack_env)));
     const char* slow_env = std::getenv("CT_PROF_SLOW");
     const float slow_ms = slow_env ? float(std::atof(slow_env)) : 18.0f;
+    const char* dump_env = std::getenv("CT_PROF_DUMP_SECONDS");
+    const int dump_seconds = dump_env ? std::max(10, std::min(600, std::atoi(dump_env))) : 60;
     MemoryInfo mi{};
     u32 pi = 0;
     svcQueryMemory(&mi, &pi, reinterpret_cast<uint64_t>(&ct_prof_anchor));
@@ -249,17 +297,18 @@ void Run(void*) {
     LOGI("prof: sampling %s at %d Hz, frames over %.0f ms logged, text %lX size %lX", all ? "every guest thread" : "the game thread",
          hz, slow_ms, g_text, g_text_size);
     std::vector<Target> targets;
-    std::unordered_map<uint32_t, std::pair<Handle, uint64_t>> cpu_of;  // guest thread: handle, ticks at the last report
+    struct CpuThread { Handle handle; CpuMark last; };
+    std::unordered_map<uint32_t, CpuThread> cpu_of;
     Frames fr;
     const uint64_t freq = armGetSystemTickFreq();
-    uint64_t start = armGetSystemTick(), last_dump = start, last_scan = 0;
+    uint64_t start = armGetSystemTick(), last_dump = start, last_table = start, last_scan = 0;
     for (;;) {
         uint64_t now = armGetSystemTick();
         if (now - last_scan > freq) {  // threads come and go: look again each second
             last_scan = now;
             for (auto& t : kernel::Threads()) {
                 if (!t->host_thread || !t->ctx) continue;
-                if (!cpu_of.count(t->id)) cpu_of[t->id] = {Handle(t->host_thread), ThreadTicks(Handle(t->host_thread))};
+                if (!cpu_of.count(t->id)) cpu_of[t->id] = {Handle(t->host_thread), MeasureCpu(Handle(t->host_thread))};
                 if (!all && t->id != 0x14) continue;
                 bool known = std::any_of(targets.begin(), targets.end(), [&](Target& x) { return x.id == t->id; });
                 if (!known) targets.push_back({t->id, Handle(t->host_thread)});
@@ -274,13 +323,19 @@ void Run(void*) {
         if (game && kernel::g_base) {
             uint32_t swap = kernel::R32(kSwapCount);
             if (swap != fr.last_swap) {
-                uint64_t cpu = ThreadTicks(game->handle);
+                const CpuMark cpu = MeasureCpu(game->handle);
                 if (fr.last_tick) {
-                    float wall = float(double(now - fr.last_tick) * 1000.0 / double(freq));
-                    float busy = float(double(cpu - fr.last_cpu) * 1000.0 / double(freq));
-                    fr.wall.push_back(wall);
-                    fr.cpu.push_back(busy);
-                    if ((wall > slow_ms || busy > slow_ms) && fr.slow_logged < 8 && game->frame.samples) {
+                    const uint32_t span = swap - fr.last_swap;
+                    fr.observed_frames += span;
+                    const bool valid = cpu.valid && fr.last_cpu_valid && cpu.wall > fr.last_tick && cpu.ticks >= fr.last_cpu;
+                    const float wall = valid ? float(double(cpu.wall - fr.last_tick) * 1000.0 / double(freq)) : 0;
+                    const float busy = valid ? float(double(cpu.ticks - fr.last_cpu) * 1000.0 / double(freq)) : 0;
+                    // A logging/scheduling gap can span many actual frames.
+                    // Its aggregate duration is not an individual frame tail.
+                    if (span != 1) { ++fr.merged_segments; fr.merged_frames += span; }
+                    else if (!valid) ++fr.invalid_intervals;
+                    else { fr.wall.push_back(wall); fr.cpu.push_back(busy); }
+                    if (span == 1 && valid && (wall > slow_ms || busy > slow_ms) && fr.slow_logged < 8 && game->frame.samples) {
                         fr.slow_logged++;
                         LOGI("prof: slow frame %u: %.1f ms, game thread CPU %.1f ms, %llu samples", swap, wall, busy,
                              (unsigned long long)game->frame.samples);
@@ -290,8 +345,9 @@ void Run(void*) {
                 }
                 game->frame.Clear();
                 fr.last_swap = swap;
-                fr.last_tick = now;
-                fr.last_cpu = cpu;
+                fr.last_tick = cpu.wall;
+                fr.last_cpu = cpu.ticks;
+                fr.last_cpu_valid = cpu.valid;
             }
         }
         if (now - last_dump > 10 * freq) {
@@ -300,29 +356,45 @@ void Run(void*) {
                  "p99 %.2f max %.2f",
                  double(now - start) / double(freq), fr.wall.size(), Pct(fr.wall, 0.5), Pct(fr.wall, 0.9), Pct(fr.wall, 0.99),
                  Pct(fr.wall, 1.0), Pct(fr.cpu, 0.5), Pct(fr.cpu, 0.9), Pct(fr.cpu, 0.99), Pct(fr.cpu, 1.0));
+            LOGI("prof: frame coverage: %zu single-swap intervals, %llu observed swaps; %llu merged segments (%llu swaps) "
+                 "excluded from percentiles, %llu invalid CPU intervals", fr.wall.size(), (unsigned long long)fr.observed_frames,
+                 (unsigned long long)fr.merged_segments, (unsigned long long)fr.merged_frames, (unsigned long long)fr.invalid_intervals);
             std::string shares;
             for (auto& [id, hc] : cpu_of) {
-                uint64_t ticks = ThreadTicks(hc.first);
-                if (ticks < hc.second) continue;
+                const CpuMark mark = MeasureCpu(hc.handle);
+                const CpuMark last = hc.last;
+                hc.last = mark;
+                if (!mark.valid || !last.valid || mark.ticks < last.ticks || mark.wall <= last.wall) continue;
                 char buf[32];
-                std::snprintf(buf, sizeof buf, " %X %.1f%%", id, 100.0 * double(ticks - hc.second) / double(freq) / secs);
+                std::snprintf(buf, sizeof buf, " %X %.1f%%", id, 100.0 * double(mark.ticks - last.ticks) / double(mark.wall - last.wall));
                 shares += buf;
-                hc.second = ticks;
             }
             LOGI("prof: CPU per guest thread:%s", shares.c_str());
             fr.wall.clear();
             fr.cpu.clear();
             fr.slow_logged = 0;
+            fr.observed_frames = fr.merged_segments = fr.merged_frames = fr.invalid_intervals = 0;
             for (Target& t : targets) {
                 if (!t.window.samples) continue;
                 LOGI("prof: thread %X, last %.0f s: %llu samples", t.id, secs,
                      (unsigned long long)t.window.samples);
+                LOGI("prof: quality thread %X: %.1f effective Hz; cumulative attempts %llu, failures pause/context/resume %llu/%llu/%llu; "
+                     "suspend transaction mean %.1f us max %.1f us", t.id, double(t.window.samples) / secs,
+                     (unsigned long long)t.attempts, (unsigned long long)t.pause_failures,
+                     (unsigned long long)t.context_failures, (unsigned long long)t.resume_failures,
+                     t.pauses ? 1e6 * double(t.pause_ticks) / double(freq) / double(t.pauses) : 0.0,
+                     1e6 * double(t.max_pause_ticks) / double(freq));
                 Top("self", t.window.self, t.window.samples, 25);
                 Top("incl", t.window.incl, t.window.samples, 25);
                 t.window.Clear();
             }
-            WriteTable(targets);
-            last_dump = armGetSystemTick();
+            if (now - last_table >= uint64_t(dump_seconds) * freq) {
+                WriteTable(targets);
+                last_table = now;
+            }
+            // Use report-start to report-start, including the previous dump's
+            // time. Excluding it inflated effective sample rates/window shares.
+            last_dump = now;
         }
         svcSleepThread(1'000'000'000ll / hz);
     }
