@@ -1,0 +1,6 @@
+# Optional fragment for SDK patch 5; include in the top-level SC3 config.
+# Selected Cortex-A57/O2 callers shrink without increasing host stack accesses.
+# Switch timing remains pending. No direction-flag assumption is introduced.
+[xbe]
+rep_inline = true
+rep_small = [0x00235433, 0x001B4077]

@@ -1,0 +1,1060 @@
+From dd3f0948402bb27192c27fd9d37392040bf2a880 Mon Sep 17 00:00:00 2001
+From: falk <30613+falk@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 12:02:53 +0100
+Subject: [PATCH] recomp: profile and specialize observed indirect calls
+
+---
+ harness/recomp_fuzz/fixtures/icall_target.S |  46 ++++++
+ harness/recomp_fuzz/fz_rt.cpp               |   4 +
+ harness/recomp_fuzz/icall_profile.py        | 166 ++++++++++++++++++++
+ harness/recomp_fuzz/test_icall_profile.cpp  |  49 ++++++
+ harness/recomp_fuzz/test_icall_profile.py   |  49 ++++++
+ harness/recomp_fuzz/test_icall_target.cpp   | 109 +++++++++++++
+ harness/recomp_fuzz/test_icall_target.py    | 112 +++++++++++++
+ runtime/cpu/dispatch.cpp                    |  31 ++++
+ runtime/cpu/icall_profile.h                 |  45 ++++++
+ runtime/cpu/x86_ops.h                       |   7 +
+ tools/recomp/ICALL_TARGETS.md               |  95 +++++++++++
+ tools/recomp/analysis.h                     |   2 +
+ tools/recomp/codegen.cpp                    |  18 ++-
+ tools/recomp/codegen.h                      |   4 +-
+ tools/recomp/codegen_emit.cpp               |  24 ++-
+ tools/recomp/main.cpp                       |  35 ++++-
+ 16 files changed, 786 insertions(+), 10 deletions(-)
+ create mode 100644 harness/recomp_fuzz/fixtures/icall_target.S
+ create mode 100644 harness/recomp_fuzz/icall_profile.py
+ create mode 100644 harness/recomp_fuzz/test_icall_profile.cpp
+ create mode 100644 harness/recomp_fuzz/test_icall_profile.py
+ create mode 100644 harness/recomp_fuzz/test_icall_target.cpp
+ create mode 100644 harness/recomp_fuzz/test_icall_target.py
+ create mode 100644 runtime/cpu/icall_profile.h
+ create mode 100644 tools/recomp/ICALL_TARGETS.md
+
+diff --git a/harness/recomp_fuzz/fixtures/icall_target.S b/harness/recomp_fuzz/fixtures/icall_target.S
+new file mode 100644
+index 0000000..b57bd1d
+--- /dev/null
++++ b/harness/recomp_fuzz/fixtures/icall_target.S
+@@ -0,0 +1,46 @@
++.intel_syntax noprefix
++.section .text
++.global caller, callsite, expected, alternate, kernel_caller, kernel_callsite
++caller:
++    push ebx
++    mov ebx, ecx
++    push esi
++    mov esi, edx
++    push edi
++    mov edi, eax
++    push ebp
++    mov ebp, esp
++    movdqu xmm0, xmmword ptr [0x14000]
++    push 0x11223344
++    mov eax, dword ptr [0x13000]
++callsite:
++    call eax
++    add eax, ebx
++    xor eax, esi
++    add eax, edi
++    movdqu xmmword ptr [0x14100], xmm0
++    mov esp, ebp
++    pop ebp
++    pop edi
++    pop esi
++    pop ebx
++    ret
++.org 0x100
++expected:
++    mov eax, dword ptr [esp+4]
++    add eax, ecx
++    mov edx, 0xaabbccdd
++    ret 4
++.org 0x180
++alternate:
++    mov eax, dword ptr [esp+4]
++    sub eax, ecx
++    mov edx, 0x9876
++    add ebx, 7
++    xorps xmm0, xmm0
++    ret 8
++.org 0x200
++kernel_caller:
++kernel_callsite:
++    call dword ptr [0x15000]
++    ret
+diff --git a/harness/recomp_fuzz/fz_rt.cpp b/harness/recomp_fuzz/fz_rt.cpp
+index 7eaddaf..2a52c4a 100644
+--- a/harness/recomp_fuzz/fz_rt.cpp
++++ b/harness/recomp_fuzz/fz_rt.cpp
+@@ -16,6 +16,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <cstddef>
++#include <cstdint>
+ #include <string>
+ #include <fcntl.h>
+ #include <sys/mman.h>
+@@ -25,6 +26,9 @@
+ #include "cpu/x86_ops.h"
+ #include "fz.h"
+ 
++// Profiling observes only host-side counters, not guest state or call semantics.
++void x86_icall_profile_record(uint32_t, uint32_t) {}
++
+ namespace {
+ // Guest memory: 4 GB of one shared memory file at g_base, with its last kWrap bytes mapped again below g_base and its
+ // first kWrap bytes again above g_base + 4 GB, so an address computed in 64 bits (disp_fold's X86_EP) that passes 0 or
+diff --git a/harness/recomp_fuzz/icall_profile.py b/harness/recomp_fuzz/icall_profile.py
+new file mode 100644
+index 0000000..2bb2958
+--- /dev/null
++++ b/harness/recomp_fuzz/icall_profile.py
+@@ -0,0 +1,166 @@
++#!/usr/bin/env python3
++"""Read complete cumulative icall-profile snapshots; report dominant site targets."""
++import argparse
++import json
++from pathlib import Path
++import re
++
++BEGIN = re.compile(r'begin thread=([0-9A-Fa-f]+) snapshot=(\d+) pairs=(\d+) dropped=(\d+) rows=(\d+)')
++ROW = re.compile(r'row thread=([0-9A-Fa-f]+) snapshot=(\d+) pc=([0-9A-Fa-f]+) target=([0-9A-Fa-f]+) count=(\d+) site_total=(\d+)')
++END = re.compile(r'end thread=([0-9A-Fa-f]+) snapshot=(\d+)')
++
++
++def snapshots(lines, history=False):
++    """Latest complete snapshot per thread; never sum repeated cumulative dumps."""
++    pending, complete, archive = {}, {}, {}
++    for line in lines:
++        if 'icall-profile: ' not in line:
++            continue
++        text = line.split('icall-profile: ', 1)[1].strip()
++        if m := BEGIN.fullmatch(text):
++            thread, serial, pairs, dropped, expected = m.groups()
++            key = (thread.upper(), int(serial))
++            if 0 <= int(expected) <= int(pairs) <= 65536:
++                pending[key] = dict(thread=key[0], snapshot=key[1], pairs=int(pairs), dropped=int(dropped),
++                                    expected=int(expected), rows={}, valid=True)
++        elif m := ROW.fullmatch(text):
++            thread, serial, pc, target, count, total = m.groups()
++            state = pending.get((thread.upper(), int(serial)))
++            if state is None:
++                continue
++            pc, target, count, total = int(pc, 16), int(target, 16), int(count), int(total)
++            row = dict(pc=pc, target=target, count=count, site_total=total)
++            key = (pc, target)
++            if (not 0 <= pc <= 0xFFFFFFFF or not 0 <= target <= 0xFFFFFFFF or
++                    not 0 < count <= total <= state['snapshot'] or
++                    (key in state['rows'] and state['rows'][key] != row)):
++                state['valid'] = False
++            else:
++                state['rows'][key] = row
++        elif m := END.fullmatch(text):
++            thread, serial = m.groups()
++            state = pending.pop((thread.upper(), int(serial)), None)
++            if state is None or not state['valid'] or len(state['rows']) != state['expected']:
++                continue
++            totals = {}
++            for row in state['rows'].values():
++                if row['pc'] in totals and totals[row['pc']] != row['site_total']:
++                    state['valid'] = False
++                totals[row['pc']] = row['site_total']
++            if not state['valid'] or sum(row['count'] for row in state['rows'].values()) > state['snapshot']:
++                continue
++            previous = complete.get(state['thread'])
++            state['rows'] = list(state['rows'].values())
++            del state['valid'], state['expected']
++            archive[(state['thread'], state['snapshot'])] = state
++            if previous is None or state['snapshot'] >= previous['snapshot']:
++                complete[state['thread']] = state
++    if history:
++        result = {}
++        for _, state in sorted(archive.items()):
++            result.setdefault(state['thread'], []).append(state)
++        return result
++    return complete
++
++
++def window(before, after):
++    """Only subtract pairs seen in both top lists; an absent row is not zero."""
++    old = {(r['pc'], r['target']): r for r in before['rows']}
++    totals = {r['pc']: r['site_total'] for r in before['rows']}
++    rows = []
++    for row in after['rows']:
++        previous = old.get((row['pc'], row['target']))
++        if previous is None:
++            continue
++        count = row['count'] - previous['count']
++        total = row['site_total'] - totals[row['pc']]
++        if 0 < count <= total:
++            rows.append(dict(pc=row['pc'], target=row['target'], count=count, site_total=total))
++    return {**after, 'snapshot': after['snapshot'] - before['snapshot'], 'start': before['snapshot'],
++            'end': after['snapshot'], 'dropped': max(before['dropped'], after['dropped']), 'rows': rows}
++
++
++def candidates(snapshot, min_count=1000, min_share=0.9):
++    if snapshot['dropped']:
++        return []  # missing pairs make target fractions incomplete
++    best = {}
++    for row in snapshot['rows']:
++        pc = row['pc']
++        if pc not in best or (row['count'], -row['target']) > (best[pc]['count'], -best[pc]['target']):
++            best[pc] = row
++    result = []
++    for row in best.values():
++        share = row['count'] / row['site_total']
++        if row['count'] >= min_count and share >= min_share:
++            result.append({**row, 'share': share})
++    return sorted(result, key=lambda row: (-row['count'], row['pc']))
++
++
++def callable_sites(gen):
++    """Filter tail jumps and catch continuations before writing CALL hints."""
++    sites = set()
++    for path in gen.glob('x86_recomp.*.cpp'):
++        for pc, operand in re.findall(r'^\s*// ([0-9A-Fa-f]{8}) call (.*)$', path.read_text(), re.M):
++            if not operand.startswith('0x'):
++                sites.add(int(pc, 16))
++    targets = {int(v, 16) for v in re.findall(r'X86_EXTERN_FUNC\(sub_([0-9A-Fa-f]{8})\)', (gen/'x86_recomp_shared.h').read_text())}
++    mapping = (gen/'x86_func_mapping.cpp').read_text()
++    if m := re.search(r'X86Continuations\[\] = \{(.*?)\};', mapping, re.S):
++        targets -= {int(v, 16) for v in re.findall(r'0x([0-9A-Fa-f]+)', m[1])}
++    return sites, targets
++
++
++def main():
++    p = argparse.ArgumentParser(description=__doc__)
++    p.add_argument('log', type=Path)
++    p.add_argument('--thread', help='TLS token from the log; default: the thread with most recorded calls')
++    p.add_argument('--min-count', type=int, default=1000)
++    p.add_argument('--min-share', type=float, default=0.9)
++    p.add_argument('--last-snapshots', type=int, default=0, help='use deltas over this many reports instead of lifetime counts')
++    p.add_argument('--json', type=Path)
++    p.add_argument('--generated', type=Path, help='matching generated tree; filter to CALL sites and non-continuation targets')
++    p.add_argument('--hints', type=Path, help='write [[icall_target]] TOML entries (requires --generated)')
++    a = p.parse_args()
++    if a.min_count < 1 or not 0 <= a.min_share <= 1 or a.last_snapshots < 0:
++        p.error('min-count must be positive, min-share in 0..1, and last-snapshots nonnegative')
++    if a.hints and not a.generated:
++        p.error('--hints requires --generated to filter CALL sites and targets')
++    with a.log.open(errors='replace') as f:
++        history = snapshots(f, history=True)
++    data = {thread: reports[-1] for thread, reports in history.items()}
++    if not data:
++        p.error('no complete icall-profile snapshots')
++    if a.thread:
++        token = a.thread.upper().removeprefix('0X')
++        if token not in data:
++            p.error(f'no complete snapshot for thread {token}')
++        snapshot = data[token]
++    else:
++        snapshot = max(data.values(), key=lambda s: (s['snapshot'], s['thread']))
++    if a.last_snapshots:
++        reports = history[snapshot['thread']]
++        if len(reports) <= a.last_snapshots:
++            p.error('not enough complete snapshots for that window')
++        snapshot = window(reports[-1 - a.last_snapshots], reports[-1])
++    rows = candidates(snapshot, a.min_count, a.min_share)
++    if a.generated:
++        sites, targets = callable_sites(a.generated)
++        rows = [row for row in rows if row['pc'] in sites and row['target'] in targets]
++    print(f"thread {snapshot['thread']}: {snapshot['snapshot']} calls, {snapshot['pairs']} pairs, {snapshot['dropped']} dropped")
++    if 'start' in snapshot:
++        print(f"window: calls {snapshot['start']}..{snapshot['end']}; only pairs present at both endpoints")
++    print('callsite  target    target calls / site calls    observed share')
++    for row in rows:
++        print(f"{row['pc']:08X}  {row['target']:08X}  {row['count']:12d} / {row['site_total']:<12d} {row['share']:8.2%}")
++    if a.json:
++        a.json.write_text(json.dumps(dict(snapshot=snapshot, candidates=rows), indent=2) + '\n')
++    if a.hints:
++        text = '# Observed targets only: generated code checks each target and retains normal dispatch on a miss.\n'
++        for row in rows:
++            text += (f"\n# {row['count']} / {row['site_total']} calls ({row['share']:.2%})\n"
++                     f"[[icall_target]]\nat = 0x{row['pc']:08X}\ntarget = 0x{row['target']:08X}\n")
++        a.hints.write_text(text)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/harness/recomp_fuzz/test_icall_profile.cpp b/harness/recomp_fuzz/test_icall_profile.cpp
+new file mode 100644
+index 0000000..430efda
+--- /dev/null
++++ b/harness/recomp_fuzz/test_icall_profile.cpp
+@@ -0,0 +1,49 @@
++#include "cpu/icall_profile.h"
++#include "cpu/x86_ops.h"
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++
++static unsigned records;
++void x86_icall_profile_record(uint32_t pc, uint32_t target) {
++    assert(pc == 0x123456 && target == 0x654321);
++    ++records;
++}
++static void Callee(X86Context& ctx, uint8_t* base) {
++    ctx.eax += 9;
++    ctx.esp += 8;
++    ctx.last_icall = 0x654321;
++    ++base[0];
++}
++void x86_icall_miss(X86Context& ctx, uint8_t* base, uint32_t target, uint64_t* site) {
++    const intptr_t delta = intptr_t(&Callee) - intptr_t(&x86_icall_miss);
++    assert(delta && delta == int32_t(delta));
++    *site = uint64_t(target) << 32 | uint32_t(delta);
++    Callee(ctx, base);
++}
++int main() {
++    X86ICallProfile p(3);
++    p.Record(1, 20); p.Record(1, 20); p.Record(1, 21); p.Record(2, 20);
++    auto top = p.Top(1);
++    assert(top.size() == 1 && top[0].pc == 1 && top[0].target == 20 && top[0].count == 2 && top[0].site_total == 3);
++    p.Record(3, 22); // capped: new pairs stop allocating, existing pairs still count
++    p.Record(1, 20);
++    assert(p.Calls() == 6 && p.Pairs() == 3 && p.Dropped() == 1);
++    assert(p.Top(0).empty());
++    top = p.Top(100);
++    assert(top.size() == 3 && top[0].count == 3 && top[0].site_total == 4);
++    assert(top[1].pc == 1 && top[2].pc == 2); // deterministic tie order
++    X86ICallProfile other;
++    assert(other.Calls() == 0 && other.Top(100).empty());
++    X86Context a{}, b{};
++    a.esp = b.esp = 64;
++    uint8_t ma[128]{}, mb[128]{};
++    uint64_t ca = 0, cb = 0;
++    for (int i = 0; i < 2; ++i) { // miss then hit
++        x86_icall_site(a, ma, 0x654321, &ca);
++        x86_icall_site_profile(b, mb, 0x654321, &cb, 0x123456);
++        assert(!std::memcmp(&a, &b, sizeof a) && !std::memcmp(ma, mb, sizeof ma) && ca == cb);
++    }
++    assert(records == 2);
++    std::puts("icall profile: counts, cap, denominators, deterministic top rows, miss/hit guest-state equivalence passed");
++}
+diff --git a/harness/recomp_fuzz/test_icall_profile.py b/harness/recomp_fuzz/test_icall_profile.py
+new file mode 100644
+index 0000000..aebe8bf
+--- /dev/null
++++ b/harness/recomp_fuzz/test_icall_profile.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++from icall_profile import snapshots, candidates, window, callable_sites
++from pathlib import Path
++import tempfile
++
++log = '''prefix icall-profile: begin thread=A snapshot=100 pairs=2 dropped=0 rows=2
++icall-profile: row thread=A snapshot=100 pc=10 target=20 count=90 site_total=100
++icall-profile: row thread=A snapshot=100 pc=10 target=20 count=90 site_total=100
++icall-profile: row thread=A snapshot=100 pc=10 target=21 count=10 site_total=100
++icall-profile: end thread=A snapshot=100
++icall-profile: begin thread=B snapshot=200 pairs=1 dropped=0 rows=1
++icall-profile: row thread=B snapshot=200 pc=11 target=22 count=200 site_total=200
++icall-profile: end thread=B snapshot=200
++icall-profile: begin thread=A snapshot=300 pairs=2 dropped=0 rows=1
++icall-profile: row thread=A snapshot=300 pc=10 target=21 count=250 site_total=300
++icall-profile: end thread=A snapshot=300
++icall-profile: begin thread=A snapshot=400 pairs=2 dropped=0 rows=2
++icall-profile: row thread=A snapshot=400 pc=10 target=20 count=399 site_total=400
++'''.splitlines()
++s = snapshots(log)
++assert s['A']['snapshot'] == 300 and s['B']['snapshot'] == 200
++assert candidates(s['A'], 1, .9) == []
++assert candidates(s['A'], 1, .8)[0]['count'] == 250
++assert len(candidates(s['B'], 1, 1)) == 1
++assert not candidates({**s['B'], 'dropped': 1}, 1, 0)
++# Conflicting totals and truncated reports must not replace the previous snapshot.
++bad = '''icall-profile: begin thread=B snapshot=500 pairs=2 dropped=0 rows=2
++icall-profile: row thread=B snapshot=500 pc=11 target=22 count=200 site_total=300
++icall-profile: row thread=B snapshot=500 pc=11 target=23 count=100 site_total=301
++icall-profile: end thread=B snapshot=500'''.splitlines()
++assert snapshots(log + bad)['B']['snapshot'] == 200
++archive = snapshots(log, history=True)
++assert len(archive['A']) == 2 and len(archive['B']) == 1
++w = window(archive['A'][0], archive['A'][1])
++assert w['snapshot'] == 200
++# The old target had 10/100 calls, the new snapshot 250/300; its delta cannot
++# exceed total calls in the window. Reject inconsistent data, don't invent a hint.
++assert w['rows'] == []
++after = {**archive['A'][1], 'rows': [dict(pc=0x10,target=0x21,count=150,site_total=300),
++                                  dict(pc=0x11,target=0x22,count=50,site_total=50)]}
++w = window(archive['A'][0], after)
++assert w['rows'] == [dict(pc=0x10,target=0x21,count=140,site_total=200)]
++with tempfile.TemporaryDirectory() as directory:
++    gen = Path(directory)
++    (gen/'x86_recomp.0.cpp').write_text('// 00000010 call [eax]\n// 00000011 jmp eax\n// 00000012 call 0x00200000\n')
++    (gen/'x86_recomp_shared.h').write_text('X86_EXTERN_FUNC(sub_00000020);\nX86_EXTERN_FUNC(sub_00000021);\n')
++    (gen/'x86_func_mapping.cpp').write_text('const uint32_t X86Continuations[] = {0x21u, 0};')
++    assert callable_sites(gen) == ({0x10}, {0x20})
++print('profile parser: cumulative snapshots, duplicates, interleaving, truncation, denominators, drops passed')
+diff --git a/harness/recomp_fuzz/test_icall_target.cpp b/harness/recomp_fuzz/test_icall_target.cpp
+new file mode 100644
+index 0000000..66f36a0
+--- /dev/null
++++ b/harness/recomp_fuzz/test_icall_target.cpp
+@@ -0,0 +1,109 @@
++#include "cpu/x86_ops.h"
++#include <array>
++#include <cassert>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++#define DECL(mode) \
++extern "C" void mode##_imp_00011000(X86Context&, uint8_t*); \
++extern "C" void mode##_sub_00011100(X86Context&, uint8_t*); \
++extern "C" void mode##_sub_00011180(X86Context&, uint8_t*);
++DECL(off) DECL(on) DECL(fixed_off) DECL(fixed_on) DECL(profile)
++#undef DECL
++
++namespace {
++std::array<X86Func*, 0x300> table;
++bool override_enabled, throw_enabled;
++unsigned records;
++struct Thrown {};
++struct Version { X86Func *caller, *expected, *alternate; };
++#define VER(mode) Version{mode##_imp_00011000, mode##_sub_00011100, mode##_sub_00011180}
++const Version baseline = VER(off), guarded = VER(on), fixed_baseline = VER(fixed_off), fixed_guarded = VER(fixed_on), profiled = VER(profile);
++#undef VER
++void Install(const Version& v) { table.fill(nullptr); table[0x100] = v.expected; table[0x180] = v.alternate; }
++}
++X86Func* const* x86_icall_table = table.data();
++uint32_t x86_icall_lo = 0x11000, x86_icall_count = uint32_t(table.size());
++void FixtureOverride(X86Context& ctx) {
++    if (!override_enabled) return;
++    ctx.ebx ^= 0x13579;
++    ctx.xmm[0].u[0] ^= 0x76543210;
++    ctx.esp += 4; // deliberately different cleanup from the decoded guest leaf
++    if (throw_enabled) throw Thrown{};
++}
++void x86_icall_profile_record(uint32_t pc, uint32_t target) {
++    assert(pc >= 0x11000 && pc < 0x11100);
++    assert(target == 0x11100 || target == 0x11180 || target == 0xFD000004);
++    ++records;
++}
++void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target) {
++    ctx.last_icall = target;
++    const uint32_t i = target - x86_icall_lo;
++    if (i < table.size() && table[i]) table[i](ctx, base);
++    else {
++        assert(target == 0xFD000004); // host-thunk fallback
++        ctx.eax ^= 0xC0FFEE;
++        ctx.ebx += 17;
++        ctx.esp += 8;
++        ctx.xmm[0].u[3] = 0xBADBEEF;
++    }
++}
++void x86_icall_miss(X86Context& ctx, uint8_t* base, uint32_t target, uint64_t* site) {
++    const uint32_t i = target - x86_icall_lo;
++    if (i < table.size() && table[i]) {
++        const intptr_t d = intptr_t(table[i]) - intptr_t(&x86_icall_miss);
++        assert(d && d == int32_t(d));
++        *site = uint64_t(target) << 32 | uint32_t(d);
++        ctx.last_icall = target;
++        table[i](ctx, base);
++    } else x86_icall(ctx, base, target);
++}
++void x86_kernel(X86Context&, uint8_t*, uint32_t) { std::abort(); }
++
++int main() {
++    std::mt19937 rng(0xA57);
++    unsigned comparisons = 0;
++    for (int c = 0; c < 3000; ++c) {
++        X86Context initial{};
++        initial.eax = rng(); initial.ebx = rng(); initial.ecx = rng(); initial.edx = rng();
++        initial.esi = rng(); initial.edi = rng(); initial.ebp = rng(); initial.esp = 0x18000;
++        initial.last_icall = rng();
++        for (auto& x : initial.xmm) for (auto& w : x.u) w = rng();
++        std::vector<uint8_t> start(0x20000, 0xA5);
++        uint8_t* base = start.data();
++        const uint32_t target = std::array<uint32_t,3>{0x11100,0x11180,0xFD000004}[c % 3];
++        X86_MEM32(0x13000) = target;
++        for (uint32_t at = 0x14000; at < 0x14010; at += 4) X86_MEM32(at) = rng();
++        for (int mode = 0; mode < 4; ++mode) {
++            const bool fixed = mode >= 2;
++            const Version& a = fixed ? fixed_baseline : baseline;
++            const Version& b = mode == 1 ? profiled : (fixed ? fixed_guarded : guarded);
++            override_enabled = fixed;
++            throw_enabled = mode == 3;
++            auto ma = start, mb = start;
++            X86Context ca = initial, cb = initial;
++            bool ta = false, tb = false;
++            Install(a);
++            try { a.caller(ca, ma.data()); } catch (const Thrown&) { ta = true; }
++            Install(b);
++            records = 0;
++            try { b.caller(cb, mb.data()); } catch (const Thrown&) { tb = true; }
++            assert(records == (mode == 1 ? 1u : 0u));
++            if (ta != tb || std::memcmp(&ca, &cb, sizeof ca) || ma != mb) {
++                std::fprintf(stderr,"guard mismatch case %d mode %d target %x exceptions %d/%d\n",c,mode,target,ta,tb);
++                const auto* wa = reinterpret_cast<const uint32_t*>(&ca);
++                const auto* wb = reinterpret_cast<const uint32_t*>(&cb);
++                for (size_t i = 0; i < sizeof ca/4; ++i) if (wa[i] != wb[i])
++                    std::fprintf(stderr,"ctx[%zu] %08x != %08x\n",i,wa[i],wb[i]);
++                std::abort();
++            }
++            if (!tb) assert(cb.esp == initial.esp + 4);
++            assert(cb.last_icall == target);
++            ++comparisons;
++        }
++    }
++    std::printf("guarded calls: %u generated-code comparisons passed (hit/miss, NV/XMM clobber, cleanup, host override, exception, profiling)\n", comparisons);
++}
+diff --git a/harness/recomp_fuzz/test_icall_target.py b/harness/recomp_fuzz/test_icall_target.py
+new file mode 100644
+index 0000000..eed0ccd
+--- /dev/null
++++ b/harness/recomp_fuzz/test_icall_target.py
+@@ -0,0 +1,112 @@
++#!/usr/bin/env python3
++"""Generate a tiny original XBE fixture and exercise guarded direct calls.
++
++Requires GNU x86 binutils (as/ld/objcopy/nm), the built xbe_recomp, and a C++20
++compiler. --cxx/--runner also support AArch64 Linux plus QEMU.
++"""
++import argparse
++from pathlib import Path
++import shlex
++import struct
++import subprocess
++
++here = Path(__file__).resolve().parent
++p = argparse.ArgumentParser(description=__doc__)
++p.add_argument('--tool', type=Path, required=True)
++p.add_argument('--out', type=Path, required=True)
++p.add_argument('--cxx', default='/usr/bin/c++')
++p.add_argument('--runner', default='')
++p.add_argument('--sanitize', action='store_true')
++a = p.parse_args()
++a.out = a.out.resolve()
++a.out.mkdir(parents=True, exist_ok=True)
++subprocess.run(['as', '--32', str(here/'fixtures/icall_target.S'), '-o', str(a.out/'fixture.o')], check=True)
++subprocess.run(['ld', '-m', 'elf_i386', '-Ttext=0x11000', '-e', 'caller', str(a.out/'fixture.o'), '-o', str(a.out/'fixture.elf')], check=True)
++subprocess.run(['objcopy', '-O', 'binary', '--only-section=.text', str(a.out/'fixture.elf'), str(a.out/'fixture.bin')], check=True)
++symbols = {}
++for line in subprocess.check_output(['nm', '-n', str(a.out/'fixture.elf')], text=True).splitlines():
++    fields = line.split()
++    if len(fields) == 3:
++        symbols[fields[2]] = int(fields[0], 16)
++code = (a.out/'fixture.bin').read_bytes()
++header = bytearray(0x1000)
++header[:4] = b'XBEH'
++def word(offset, value): struct.pack_into('<I', header, offset, value)
++for offset, value in {0x104:0x10000, 0x108:0x1000, 0x10c:0x10000,
++                      0x118:0x10200, 0x11c:1, 0x120:0x10300,
++                      0x128:symbols['caller'] ^ 0xa8fc57ab, 0x158:0x15000 ^ 0x5b6d40b6}.items(): word(offset,value)
++# One executable section, with its name inside the header.
++for offset, value in {0x300:4, 0x304:0x11000, 0x308:len(code), 0x30c:0x1000,
++                      0x310:len(code), 0x314:0x10380}.items(): word(offset,value)
++header[0x380:0x386] = b'.text\0'
++(a.out/'fixture.xbe').write_bytes(header + code)
++common = f'''[xbe]
++path = "{a.out}/fixture.xbe"
++partitions = 1
++call_summaries = true
++flag_liveness = true
++icall_cache = true
++gap_fill = false
++pointer_seeds = false
++code_sections = [".text"]
++[functions]
++"0x11100" = "expected"
++"0x11180" = "alternate"
++"0x11200" = "kernel_caller"
++'''
++wraps=[]
++for mode, guarded, fixed, profile in [('off',False,False,False), ('on',True,False,False),
++                                      ('fixed_off',False,True,False), ('fixed_on',True,True,False),
++                                      ('profile',True,False,True)]:
++    gen=a.out/mode
++    text=common.replace('partitions = 1', f'out = "{gen}"\npartitions = 1\nicall_profile = {str(profile).lower()}')
++    if fixed: text+='\n[symbols]\nHostReplaceable = 0x11100\n'
++    if guarded: text+=f'\n[[icall_target]]\nat = 0x{symbols["callsite"]:X}\ntarget = 0x11100\n'
++    config=a.out/f'{mode}.toml';config.write_text(text)
++    subprocess.run([str(a.tool.resolve()),str(config)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
++    body=(gen/'x86_recomp.0.cpp').read_text()
++    assert ('if (t == 0x11100u)' in body) == guarded
++    prelude='#include "cpu/x86_ops.h"\n#undef X86_WEAK_ALIAS\n#define X86_WEAK_ALIAS(name, impl)\n'
++    for addr in [0x11000,0x11100,0x11180,0x11200]:
++        prelude+=f'#define sub_{addr:08X} {mode}_sub_{addr:08X}\n#define __imp__sub_{addr:08X} {mode}_imp_{addr:08X}\n'
++    prelude+=f'#include "{gen}/x86_recomp.0.cpp"\n'
++    prelude+='extern void FixtureOverride(X86Context&);\n'
++    for addr in [0x11000,0x11100,0x11180,0x11200]:
++        prelude+=f'extern "C" void {mode}_sub_{addr:08X}(X86Context& ctx,uint8_t* base) {{ {mode}_imp_{addr:08X}(ctx,base);'
++        if addr==0x11100: prelude+=' FixtureOverride(ctx);'
++        prelude+=' }\n'
++    wrap=a.out/f'{mode}.cpp';wrap.write_text(prelude);wraps.append(str(wrap))
++# Validation failures must be explicit, not silently ignored hints.
++for name,at,target,extra in [('instruction',symbols['expected'],0x11100,''),('unknown',symbols['callsite'],0xDEAD0000,''),
++                            ('kernel',symbols['kernel_callsite'],0x11100,''),
++                            ('duplicate',symbols['callsite'],0x11100,f'\n[[icall_target]]\nat=0x{symbols["callsite"]:X}\ntarget=0x11180\n')]:
++    config=a.out/f'bad-{name}.toml'
++    config.write_text(common.replace('partitions = 1',f'out = "{a.out}/bad-{name}"\npartitions = 1')+
++                      f'\n[[icall_target]]\nat=0x{at:X}\ntarget=0x{target:X}\n'+extra)
++    result=subprocess.run([str(a.tool.resolve()),str(config)],capture_output=True,text=True)
++    assert result.returncode and 'icall_target' in result.stderr,(name,result)
++for name,text,key in [
++    ('target-table', common+'\n[icall_target]\nat=0x11000\ntarget=0x11100\n', 'icall_target'),
++    ('profile-type', common.replace('icall_cache = true','icall_cache = true\nicall_profile = "yes"'), 'icall_profile'),
++    ('profile-no-cache', common.replace('icall_cache = true','icall_cache = false\nicall_profile = true'), 'icall_profile')]:
++    config=a.out/f'bad-{name}.toml'
++    config.write_text(text.replace('partitions = 1',f'out = "{a.out}/bad-{name}"\npartitions = 1'))
++    result=subprocess.run([str(a.tool.resolve()),str(config)],capture_output=True,text=True)
++    assert result.returncode and key in result.stderr,(name,result)
++fragment=a.out/'options-fragment.toml'
++fragment.write_text('[xbe]\nicall_profile=true\ncall_keep_gprs=true\n')
++for enabled in [True, False]:
++    gen=a.out/f'included-{enabled}'
++    text=f'includes = ["{fragment}"]\n'+common.replace('partitions = 1',f'out = "{gen}"\npartitions = 1')
++    if not enabled:
++        text=text.replace('call_summaries = true','call_summaries = false\ncall_keep_gprs=false\nicall_profile=false')
++        text=text.replace('icall_cache = true','icall_cache = false')
++    config=a.out/f'included-{enabled}.toml';config.write_text(text)
++    result=subprocess.run([str(a.tool.resolve()),str(config)],capture_output=True,text=True)
++    assert result.returncode == 0,result.stderr
++    assert ('x86_icall_site_profile(' in (gen/'x86_recomp.0.cpp').read_text()) == enabled
++cmd=shlex.split(a.cxx)+['-std=gnu++20','-O2','-g','-fno-strict-aliasing','-ffp-contract=off','-I'+str(here.parent.parent/'runtime')]
++if a.sanitize:cmd+=['-fsanitize=address,undefined','-fno-omit-frame-pointer']
++exe=a.out/'test'
++subprocess.run(cmd+[str(here/'test_icall_target.cpp')]+wraps+['-o',str(exe)],check=True)
++subprocess.run(shlex.split(a.runner)+[str(exe)],check=True)
+diff --git a/runtime/cpu/dispatch.cpp b/runtime/cpu/dispatch.cpp
+index 230fad0..576a3b0 100644
+--- a/runtime/cpu/dispatch.cpp
++++ b/runtime/cpu/dispatch.cpp
+@@ -14,11 +14,14 @@
+ #include <cstdlib>
+ #include <filesystem>
+ #include <mutex>
++#include <thread>
++#include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+ 
+ #include "core/log.h"
+ #include "cpu/x86_ops.h"
++#include "cpu/icall_profile.h"
+ #include "kernel/kernel.h"
+ 
+ #ifdef _WIN32
+@@ -75,6 +78,34 @@ Export g_exports[400];
+ 
+ X86Func* const* x86_icall_table = nullptr;
+ uint32_t x86_icall_lo = 0, x86_icall_count = 0;
++
++void x86_icall_profile_record(uint32_t pc, uint32_t target) {
++    // Keep diagnostic state out of the title's static TLS layout. Only the
++    // explicitly instrumented build pays for this lock; never hold it while logging.
++    struct State { std::mutex lock; std::unordered_map<std::thread::id, X86ICallProfile> threads; };
++    static State state;
++    const auto id = std::this_thread::get_id();
++    std::vector<X86ICallProfile::Row> rows;
++    unsigned long long snapshot, dropped;
++    size_t pairs;
++    {
++        std::lock_guard<std::mutex> lock(state.lock);
++        auto& profile = state.threads[id];
++        profile.Record(pc, target);
++        if (profile.Calls() & ((1u << 18) - 1)) return;
++        rows = profile.Top(64);
++        snapshot = (unsigned long long)profile.Calls();
++        dropped = (unsigned long long)profile.Dropped();
++        pairs = profile.Pairs();
++    }
++    const auto thread = (unsigned long long)std::hash<std::thread::id>{}(id);
++    LOGR("icall-profile: begin thread=%llX snapshot=%llu pairs=%zu dropped=%llu rows=%zu", thread, snapshot,
++         pairs, dropped, rows.size());
++    for (const auto& row : rows)
++        LOGR("icall-profile: row thread=%llX snapshot=%llu pc=%08X target=%08X count=%llu site_total=%llu",
++             thread, snapshot, row.pc, row.target, (unsigned long long)row.count, (unsigned long long)row.site_total);
++    LOGR("icall-profile: end thread=%llX snapshot=%llu", thread, snapshot);
++}
+ #ifdef X86_ICALL_STATS
+ uint64_t x86_icall_stats[3];
+ void x86_icall_report() {
+diff --git a/runtime/cpu/icall_profile.h b/runtime/cpu/icall_profile.h
+new file mode 100644
+index 0000000..8ef9bb0
+--- /dev/null
++++ b/runtime/cpu/icall_profile.h
+@@ -0,0 +1,45 @@
++#pragma once
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <unordered_map>
++#include <vector>
++
++// A collector for one host thread; synchronization belongs to the caller.
++// Counts are cumulative. A finite pair limit bounds malformed/dynamic workloads.
++class X86ICallProfile {
++public:
++    struct Row { uint32_t pc, target; uint64_t count, site_total; };
++    explicit X86ICallProfile(size_t limit = 65536) : limit_(limit) {}
++    void Record(uint32_t pc, uint32_t target) {
++        ++calls_;
++        const uint64_t key = uint64_t(pc) << 32 | target;
++        auto it = counts_.find(key);
++        if (it != counts_.end()) ++it->second;
++        else if (counts_.size() < limit_) counts_.emplace(key, 1);
++        else ++dropped_;
++    }
++    std::vector<Row> Top(size_t n) const {
++        std::unordered_map<uint32_t, uint64_t> totals;
++        for (const auto& [key, count] : counts_) totals[uint32_t(key >> 32)] += count;
++        std::vector<Row> rows;
++        rows.reserve(counts_.size());
++        for (const auto& [key, count] : counts_)
++            rows.push_back({uint32_t(key >> 32), uint32_t(key), count, totals.at(uint32_t(key >> 32))});
++        auto before = [](const Row& a, const Row& b) {
++            if (a.count != b.count) return a.count > b.count;
++            return a.pc != b.pc ? a.pc < b.pc : a.target < b.target;
++        };
++        const size_t keep = std::min(n, rows.size());
++        std::partial_sort(rows.begin(), rows.begin() + keep, rows.end(), before);
++        rows.resize(keep);
++        return rows;
++    }
++    uint64_t Calls() const { return calls_; }
++    uint64_t Dropped() const { return dropped_; }
++    size_t Pairs() const { return counts_.size(); }
++private:
++    size_t limit_;
++    uint64_t calls_ = 0, dropped_ = 0;
++    std::unordered_map<uint64_t, uint64_t> counts_;
++};
+diff --git a/runtime/cpu/x86_ops.h b/runtime/cpu/x86_ops.h
+index 7482fe8..431101a 100644
+--- a/runtime/cpu/x86_ops.h
++++ b/runtime/cpu/x86_ops.h
+@@ -140,6 +140,13 @@ inline void x86_icall_site(X86Context& ctx, uint8_t* base, uint32_t target, uint
+     }
+     x86_icall_miss(ctx, base, target, site);
+ }
++// Diagnostic builds only emit this wrapper. It observes guest PCs, not ASLR-
++// dependent host addresses; normal generated code and dispatch remain unchanged.
++X86_HOST_API void x86_icall_profile_record(uint32_t pc, uint32_t target);
++inline void x86_icall_site_profile(X86Context& ctx, uint8_t* base, uint32_t target, uint64_t* site, uint32_t pc) {
++    x86_icall_profile_record(pc, target);
++    x86_icall_site(ctx, base, target, site);
++}
+ // a jump to a C++ catch continuation unwinds the host stack to the frame that resumes there (esp as the CRT set it)
+ struct X86Resume {
+     uint32_t target, esp;
+diff --git a/tools/recomp/ICALL_TARGETS.md b/tools/recomp/ICALL_TARGETS.md
+new file mode 100644
+index 0000000..a941441
+--- /dev/null
++++ b/tools/recomp/ICALL_TARGETS.md
+@@ -0,0 +1,95 @@
++# Observed indirect targets and guarded direct calls
++
++This workflow counts actual indirect calls, then specializes selected CALL sites
++with a checked direct path. It does not assume an MSVC ABI for unknown targets.
++
++## Collect
++
++In a diagnostic config, use:
++
++```toml
++[xbe]
++icall_cache = true
++icall_profile = true
++```
++
++Regenerate and build against this SDK's runtime. Every 262,144 cached indirect
++calls/jumps on a host thread, the runtime logs a complete cumulative snapshot of
++its 64 most frequent `(guest instruction PC, target)` pairs. `site_total` counts
++all targets at that site, including targets outside the top 64. Counters hold at
++most 65,536 distinct pairs per host thread; overflow is reported as `dropped`.
++Diagnostic counters use a locked host-side table, without adding static TLS.
++Logging happens after releasing that lock.
++
++This adds significant instrumentation overhead. Use the counts to identify call
++patterns, not to measure title frame time. Collect representative gameplay as
++well as loading and menus.
++
++## Inspect a phase and generate hints
++
++```sh
++python3 harness/recomp_fuzz/icall_profile.py mission.log \
++  --last-snapshots 8 --min-share .75 --min-count 1000 \
++  --generated /path/to/profiled-generated \
++  --json candidates.json --hints targets.toml
++```
++
++By default the tool chooses the host thread with the most recorded calls, or use
++`--thread TOKEN` from a report. It uses only complete snapshots and does not add
++repeated cumulative reports together. `--last-snapshots` subtracts two reports;
++only pairs present at both endpoints are usable. An absent top-list entry is
++not treated as zero. Thus phase reports can miss newly hot pairs. Dropped data
++disables hint generation. `--generated` filters tail jumps, direct CALLs and
++catch-continuation targets before writing hints.
++
++## Specialize
++
++Include the resulting fragment in the title config, or add selected entries:
++
++```toml
++[[icall_target]]
++at = 0x00011686
++target = 0x00188D91
++```
++
++Set `icall_profile = false`, regenerate and rebuild for timing. An indirect CALL
++with a hint still reads its actual guest target and pushes the same return
++address. If the target matches, it sets `ctx.last_icall` and calls the normal
++`sub_XXXXXXXX` symbol. Existing direct-call summaries then control synchronization;
++fixed/host-replaceable functions retain full synchronization. Any other target
++uses normal indirect dispatch. ESP is always reloaded; no indirect cleanup amount
++is guessed. x87 synchronization remains conservative.
++
++Hints can coexist with profiling: each branch records the call once. Duplicate
++sites, invalid addresses, non-indirect CALLs, kernel thunk slots, unknown functions
++and catch continuations are rejected. Dependencies between options are checked
++after all config includes/parent overrides are merged.
++
++Both options are disabled by default. With no hints and no profiling, generated
++files remain byte-identical to the previous generator. On ELF builds with section
++garbage collection, unreferenced profiling code is also removed from the binary.
++
++## Tests
++
++```sh
++c++ -std=gnu++20 -O2 -I runtime harness/recomp_fuzz/test_icall_profile.cpp -o /tmp/profile-test
++/tmp/profile-test
++python3 harness/recomp_fuzz/test_icall_profile.py
++python3 harness/recomp_fuzz/test_icall_target.py --tool /path/to/xbe_recomp --out /tmp/guard-test --sanitize
++python3 harness/recomp_fuzz/test_icall_target.py --tool /path/to/xbe_recomp \
++  --out /tmp/guard-test-a64 --cxx aarch64-linux-gnu-g++ \
++  --runner 'qemu-aarch64 -L /usr/aarch64-linux-gnu'
++```
++
++The guarded-call test assembles its own tiny original x86 program into a synthetic
++XBE (GNU x86 binutils required); no game assets are needed. It compares baseline
++and hinted generated C++ over 12,000 cases, including matched/mismatched targets,
++NV/XMM clobbers, differing cleanup, fixed host overrides, exception contexts and
++profiling. It also tests invalid hints and config include/override dependencies.
++On a ptraced sandbox, `ASAN_OPTIONS=detect_leaks=0` may be needed for the host
++sanitizer run; address/undefined-behavior checks remain active.
++
++The collector/parser tests cover denominators, limits, deterministic top rows,
++duplicate/interleaved/truncated snapshots, cumulative/window counts and CALL
++filtering. These checks do not prove universal game correctness or speed; retain
++real-game logs, matching build/config provenance, and later hardware measurements.
+diff --git a/tools/recomp/analysis.h b/tools/recomp/analysis.h
+index 0605563..a40c68b 100644
+--- a/tools/recomp/analysis.h
++++ b/tools/recomp/analysis.h
+@@ -44,6 +44,8 @@ struct Config {
+     double x87_static_ratio = 2;   // ...in functions with at least this many x87 instructions per call (0: all)
+     bool disp_fold = false;        // [reg + small displacement] addressed in 64 bits (no wrap at 4 GB), see codegen_emit.cpp
+     bool icall_cache = false;      // indirect calls and jumps through a cache word of their own (x86_icall_site)
++    bool icall_profile = false;    // diagnostic per-site/target counts; requires icall_cache
++    std::map<uint32_t, uint32_t> icall_targets;  // guarded direct-call target, keyed by guest CALL instruction
+     std::vector<uint32_t> hot_functions;  // emitted together, in this order, in x86_recomp.hot.cpp
+     bool call_summaries = false;   // interprocedural register summaries sync only what a direct call needs (summary.cpp)
+     bool call_keep_gprs = false;   // keep proven-preserved GPR locals across direct calls (requires call_summaries)
+diff --git a/tools/recomp/codegen.cpp b/tools/recomp/codegen.cpp
+index be6f976..7544862 100644
+--- a/tools/recomp/codegen.cpp
++++ b/tools/recomp/codegen.cpp
+@@ -23,8 +23,10 @@ std::string CodeGen::FuncName(uint32_t va) const { return Fmt("sub_%08X", va); }
+ 
+ // an indirect call or jump of a target only known at run time; with icall_cache through the site's own word of the
+ // partition's x86_icache array
+-std::string CodeGen::IcallSite(const std::string& target) {
++std::string CodeGen::IcallSite(const std::string& target, uint32_t pc) {
+     if (!an_.cfg.icall_cache) return "x86_icall_fast(ctx, base, " + target + ")";
++    if (an_.cfg.icall_profile)
++        return Fmt("x86_icall_site_profile(ctx, base, %s, &x86_icache[%zu], 0x%Xu)", target.c_str(), icache_n_++, pc);
+     return Fmt("x86_icall_site(ctx, base, %s, &x86_icache[%zu])", target.c_str(), icache_n_++);
+ }
+ 
+@@ -304,8 +306,16 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
+                 Line(Fmt("\t%sX86_PUSH32(0x%Xu); x86_kernel(ctx, base, %u);", xout.c_str(), next, ord & 0x7FFFFFFF));
+             } else {
+                 std::string ea = ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY ? AddrExpr(ops[0]) : "";
+-                Line(Fmt("\t{ uint32_t t = %s; %sX86_PUSH32(0x%Xu); %s; }", Read(ops[0], ea).c_str(), xout.c_str(), next,
+-                         IcallSite("t").c_str()));
++                if (auto hint = an_.cfg.icall_targets.find(va); hint != an_.cfg.icall_targets.end()) {
++                    std::string record = an_.cfg.icall_profile ? Fmt("x86_icall_profile_record(0x%Xu, t); ", va) : "";
++                    Line(Fmt("\t{ uint32_t t = %s; %sX86_PUSH32(0x%Xu); if (t == 0x%Xu) [[likely]] { %sctx.last_icall = t; %s(ctx, base); } else { %s; } }",
++                             Read(ops[0], ea).c_str(), xout.c_str(), next, hint->second, record.c_str(),
++                             FuncName(hint->second).c_str(), IcallSite("t", va).c_str()));
++                    ++guarded_calls_;
++                } else {
++                    Line(Fmt("\t{ uint32_t t = %s; %sX86_PUSH32(0x%Xu); %s; }", Read(ops[0], ea).c_str(), xout.c_str(), next,
++                             IcallSite("t", va).c_str()));
++                }
+             }
+             if (x87_static_ && x87_sync) Line("\t" + X87In(x87_.at(va).out));
+             pending_.valid = false;
+@@ -339,7 +349,7 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
+                     Line(Fmt("\t%sx86_kernel(ctx, base, %u); return;", xout.c_str(), ord & 0x7FFFFFFF));
+                 } else {
+                     Line(Fmt("\t{ uint32_t t = %s; X86_SAVE_FLAGS(); %s%s; return; }", Read(ops[0], ea).c_str(), xout.c_str(),
+-                             IcallSite("t").c_str()));
++                             IcallSite("t", va).c_str()));
+                 }
+             }
+             pending_.valid = false;
+diff --git a/tools/recomp/codegen.h b/tools/recomp/codegen.h
+index 11b4942..ac19b81 100644
+--- a/tools/recomp/codegen.h
++++ b/tools/recomp/codegen.h
+@@ -20,6 +20,7 @@ private:
+ 
+     std::string EmitFunction(uint32_t entry);
+     bool CheckHooks(const std::vector<uint32_t>& funcs) const;
++    bool CheckIcallTargets() const;
+     int RetBytes(const std::vector<uint32_t>& body) const;  // the one ret n of a body, or -1
+     void EmitHooks(uint32_t va, bool after);
+     void EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops, uint32_t next_body);
+@@ -37,7 +38,7 @@ private:
+     std::string Target(uint32_t t);  // goto or tail call
+     std::string Hex(uint32_t v) const;
+     std::string FuncName(uint32_t va) const;
+-    std::string IcallSite(const std::string& target);  // x86_icall_fast, or x86_icall_site with icall_cache
++    std::string IcallSite(const std::string& target, uint32_t pc);  // cached dispatch, optionally profiled by guest PC
+     void Line(const std::string& s) { body_ += s; body_ += '\n'; }
+     void Unimpl(uint32_t va, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops);
+     std::string Text(uint32_t va, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops) const;
+@@ -66,6 +67,7 @@ private:
+     size_t insn_count_ = 0;
+     int ret_bytes_ = -1;
+     size_t icache_n_ = 0;  // cache words of the partition being emitted (icall_cache)
++    size_t guarded_calls_ = 0;
+ 
+     // Static x87 stack (codegen_x87.cpp): in a function where the stack depth relative to entry is known at every
+     // instruction, st(i) is a local double (x87_fN, N the ring slot relative to the base x87_T) and the control word
+diff --git a/tools/recomp/codegen_emit.cpp b/tools/recomp/codegen_emit.cpp
+index aef0462..322de9d 100644
+--- a/tools/recomp/codegen_emit.cpp
++++ b/tools/recomp/codegen_emit.cpp
+@@ -235,7 +235,7 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
+     auto starts_call = [&](size_t i, bool& is_hook) -> bool {
+         is_hook = false;
+         if (i > 0 && IdentChar(s[i - 1])) return false;
+-        static const char* names[] = {"x86_icall(ctx, base", "x86_icall_fast(ctx, base", "x86_icall_site(ctx, base", "x86_kernel(ctx, base", "x86_trap(ctx,",
++        static const char* names[] = {"x86_icall(ctx, base", "x86_icall_fast(ctx, base", "x86_icall_site(ctx, base", "x86_icall_site_profile(ctx, base", "x86_kernel(ctx, base", "x86_trap(ctx,",
+                                       "x86_priv(ctx,", "x86_cpuid(ctx)", "x86_rep_movs(ctx,", "x86_rep_stos(ctx,"};
+         for (const char* n : names)
+             if (s.compare(i, std::strlen(n), n) == 0) return true;
+@@ -505,9 +505,30 @@ void CodeGen::EmitHooks(uint32_t va, bool after) {
+     }
+ }
+ 
++bool CodeGen::CheckIcallTargets() const {
++    for (auto [at, target] : an_.cfg.icall_targets) {
++        const Insn* info = an_.InsnAt(at);
++        ZydisDecodedInstruction in;
++        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
++        bool valid = info && info->flow == Flow::CallIndirect && an_.Decode(at, in, ops) &&
++                     (ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER || ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY) &&
++                     an_.functions.count(target) && !an_.continuations.count(target);
++        if (valid && ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[0].mem.base == ZYDIS_REGISTER_NONE &&
++            ops[0].mem.index == ZYDIS_REGISTER_NONE && ops[0].mem.segment != ZYDIS_REGISTER_FS &&
++            uint32_t(ops[0].mem.disp.value) >= an_.img.kernel_thunk &&
++            uint32_t(ops[0].mem.disp.value) < an_.img.kernel_thunk + 0x400) valid = false;
++        if (!valid) {
++            std::fprintf(stderr, "[[icall_target]] %08X -> %08X: expected an indirect CALL and a decoded non-continuation target (not a kernel slot)\n", at, target);
++            return false;
++        }
++    }
++    return true;
++}
++
+ bool CodeGen::Run() {
+     std::vector<uint32_t> funcs(an_.functions.begin(), an_.functions.end());
+     std::sort(funcs.begin(), funcs.end());
++    if (!CheckIcallTargets()) return false;
+     if (!an_.cfg.hooks.empty() && !CheckHooks(funcs)) return false;
+     if (an_.cfg.call_summaries || an_.cfg.flag_liveness) {
+         sums_.Run(an_, an_.cfg.native);
+@@ -686,6 +707,7 @@ bool CodeGen::Run() {
+     }
+ 
+     std::string stats = F("functions %zu\ninstructions %zu\n", funcs.size(), insn_count_);
++    if (!an_.cfg.icall_targets.empty()) stats += F("guarded indirect call sites %zu\n", guarded_calls_);
+     if (an_.cfg.x87_static_stack) {
+         stats += F("x87 functions %zu, static stack %zu\n", x87_funcs_, x87_static_funcs_);
+         for (auto& [why, n] : x87_fallback_) stats += F("x87 dynamic (%s) %zu\n", why.c_str(), n);
+diff --git a/tools/recomp/main.cpp b/tools/recomp/main.cpp
+index f98813c..6febab9 100644
+--- a/tools/recomp/main.cpp
++++ b/tools/recomp/main.cpp
+@@ -57,6 +57,9 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
+ //     its address and take the displacement as the load's offset; no valid guest pointer is within 64 KB of 0 or 4 GB
+ //   [xbe] icall_cache = true  each indirect call or jump keeps its last target and host function in a word of its own
+ //     (x86_icall_site), the dispatch table read only on a miss
++//   [xbe] icall_profile = true  diagnostic per-callsite/target counts (requires icall_cache), logged periodically
++//   [[icall_target]] at, target  guarded direct path for an observed indirect CALL target; all other targets use
++//     normal indirect dispatch. Both addresses must be decoded; catch continuations and kernel slots are rejected.
+ //   [xbe] hot_functions = "file" or [address, ...]  these functions go together, in this order, into
+ //     x86_recomp.hot.cpp (one object, so one run of code: fewer i-cache and TLB misses); a file (from the config's
+ //     folder) holds one hex address per line, '#' starts a comment
+@@ -114,6 +117,14 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
+     if (auto v = t["xbe"]["x87_static_ratio"].value<double>()) cfg.x87_static_ratio = *v;
+     if (auto v = t["xbe"]["disp_fold"].value<bool>()) cfg.disp_fold = *v;
+     if (auto v = t["xbe"]["icall_cache"].value<bool>()) cfg.icall_cache = *v;
++    if (auto profile = t["xbe"]["icall_profile"]) {
++        auto v = profile.value<bool>();
++        if (!v) {
++            std::fprintf(stderr, "%s: [xbe] icall_profile: expected a bool\n", path.string().c_str());
++            return false;
++        }
++        cfg.icall_profile = *v;
++    }
+     if (auto a = t["xbe"]["hot_functions"].as_array())
+         for (auto& i : *a) cfg.hot_functions.push_back(uint32_t(i.value_or(int64_t(0))));
+     if (auto v = t["xbe"]["hot_functions"].value<std::string>()) {
+@@ -146,10 +157,6 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
+             return false;
+         }
+     }
+-    if ((cfg.call_keep_gprs || !cfg.call_keep_gpr_functions.empty()) && !cfg.call_summaries) {
+-        std::fprintf(stderr, "%s: [xbe] call_keep_gprs requires call_summaries\n", path.string().c_str());
+-        return false;
+-    }
+     if (auto v = t["xbe"]["flag_liveness"].value<bool>()) cfg.flag_liveness = *v;
+     if (auto v = t["xbe"]["rep_inline"].value<bool>()) cfg.rep_inline = *v;
+     if (auto a = t["xbe"]["native_sources"].as_array())
+@@ -198,6 +205,16 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
+         std::fprintf(stderr, "%s: bad [[%s]] entry\n", path.string().c_str(), key);
+         return false;
+     };
++    if (t["icall_target"] && !t["icall_target"].is_array()) return bad("icall_target (expected array)");
++    if (auto a = t["icall_target"].as_array())
++        for (auto& e : *a) {
++            auto h = e.as_table();
++            auto at = Num(h, "at"), target = Num(h, "target");
++            if (!at || !target || *at < 0 || *target < 0 || uint64_t(*at) > UINT32_MAX || uint64_t(*target) > UINT32_MAX)
++                return bad("icall_target");
++            if (!cfg.icall_targets.emplace(uint32_t(*at), uint32_t(*target)).second)
++                return bad("icall_target (duplicate callsite)");
++        }
+     if (auto a = t["hook"].as_array())
+         for (auto& e : *a) {
+             auto h = e.as_table();
+@@ -277,6 +294,16 @@ int main(int argc, char** argv) {
+     Config cfg;
+     fs::path cfg_path = args[0];
+     if (!LoadConfig(cfg_path, cfg, xdk_dir)) return 1;
++    // Dependencies apply to the final merged configuration, not each include
++    // before its parent has supplied or overridden related options.
++    if (cfg.icall_profile && !cfg.icall_cache) {
++        std::fprintf(stderr, "%s: [xbe] icall_profile requires icall_cache\n", cfg_path.string().c_str());
++        return 1;
++    }
++    if ((cfg.call_keep_gprs || !cfg.call_keep_gpr_functions.empty()) && !cfg.call_summaries) {
++        std::fprintf(stderr, "%s: [xbe] call_keep_gprs requires call_summaries\n", cfg_path.string().c_str());
++        return 1;
++    }
+     if (x87_dynamic) cfg.x87_static_stack = false;
+     for (auto& [name, locs] : cfg.abi)
+         if (!cfg.symbols.count(name)) {
+-- 
+2.53.0
+

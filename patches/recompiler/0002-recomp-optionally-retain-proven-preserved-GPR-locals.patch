@@ -1,0 +1,218 @@
+From e74d828a8570902225062765bb62855393e1c4ee Mon Sep 17 00:00:00 2001
+From: falk <30613+falk@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 11:10:32 +0100
+Subject: [PATCH 2/2] recomp: optionally retain proven-preserved GPR locals by
+ caller
+
+---
+ harness/recomp_fuzz/test_call_keep_gprs.cpp | 40 ++++++++++++++++
+ tools/recomp/CALL_KEEP_GPRS.md              | 51 +++++++++++++++++++++
+ tools/recomp/analysis.h                     |  2 +
+ tools/recomp/codegen_emit.cpp               | 15 ++++--
+ tools/recomp/main.cpp                       | 23 ++++++++++
+ 5 files changed, 126 insertions(+), 5 deletions(-)
+ create mode 100644 harness/recomp_fuzz/test_call_keep_gprs.cpp
+ create mode 100644 tools/recomp/CALL_KEEP_GPRS.md
+
+diff --git a/harness/recomp_fuzz/test_call_keep_gprs.cpp b/harness/recomp_fuzz/test_call_keep_gprs.cpp
+new file mode 100644
+index 0000000..2ad44a9
+--- /dev/null
++++ b/harness/recomp_fuzz/test_call_keep_gprs.cpp
+@@ -0,0 +1,40 @@
++// Compile with the same includes as codegen_emit.cpp plus -ffunction-sections
++// -fdata-sections, and link with -Wl,--gc-sections (unused CodeGen members drop).
++#include <cassert>
++#include <iostream>
++#include "../../tools/recomp/codegen_emit.cpp"
++
++int main() {
++    Summary cs;
++    cs.fixed = false;
++    cs.reads = (1u << 3) | (1u << 8); // ebx and xmm0
++    cs.writes = cs.must = 1u;        // eax
++    const std::string prefix = "ctx.ebx += 1; ctx.eax += 2; ctx.esp += 4; x86_xmm0 = x86_vu(ctx.xmm[0]); ";
++    auto sum = [&](uint32_t target) -> const Summary* { return target == 0x123456 ? &cs : nullptr; };
++    auto emit = [&](const std::string& body, bool keep, bool summarized = true) {
++        std::string prologue;
++        size_t calls = 0;
++        std::function<const Summary*(uint32_t)> s;
++        if (summarized) s = sum;
++        return PromoteRegs(body, {}, prologue, s, &calls, keep);
++    };
++    const std::string body = prefix + "sub_00123456(ctx, base); ctx.eax += ctx.ebx;";
++    const auto off = emit(body, false), on = emit(body, true);
++    assert(off.find("x86_ebx = ctx.ebx;") != std::string::npos);
++    assert(on.find("x86_ebx = ctx.ebx;") == std::string::npos);
++    for (const char* text : {"ctx.ebx = x86_ebx;", "x86_eax = ctx.eax;", "ctx.esp = x86_esp;",
++                             "x86_esp = ctx.esp;", "x86_xmm0 = x86_vu(ctx.xmm[0]);"}) {
++        assert(off.find(text) != std::string::npos);
++        assert(on.find(text) != std::string::npos);
++    }
++    cs.writes |= 1u << 3;
++    assert(emit(body, true).find("x86_ebx = ctx.ebx;") != std::string::npos);
++    cs.writes &= ~(1u << 3);
++    const std::string tail = prefix + "sub_00123456(ctx, base); return;";
++    assert(emit(tail, false) == emit(tail, true));
++    for (const char* call : {"x86_icall(ctx, base, target);", "x86_kernel(ctx, base, target);",
++                             "sub_00999999(ctx, base);", "x86_cpuid(ctx);"})
++        assert(emit(prefix + call, false) == emit(prefix + call, true));
++    assert(emit(body, false, false) == emit(body, true, false));
++    std::cout << "call_keep_gprs: preserved/written GPRs, SIMD, ESP, tails, unknown and fixed calls passed\n";
++}
+diff --git a/tools/recomp/CALL_KEEP_GPRS.md b/tools/recomp/CALL_KEEP_GPRS.md
+new file mode 100644
+index 0000000..b876272
+--- /dev/null
++++ b/tools/recomp/CALL_KEEP_GPRS.md
+@@ -0,0 +1,51 @@
++# Keeping preserved GPR locals across calls
++
++This optional codegen policy uses existing interprocedural summaries. It changes
++neither the summaries nor the assumed guest calling convention.
++
++```toml
++[xbe]
++call_summaries = true
++call_keep_gprs = [0x00235433] # caller functions, not callees
++```
++
++`true` enables it for every caller; `false` or omission keeps the old policy.
++An empty address list has no effect. Invalid types/addresses and enabling it
++without `call_summaries` are errors.
++
++The normal emitter reloads a register after synchronizing it to ctx, even when
++the callee is proven not to change it. This shortens host live ranges and can
++avoid host stack spills. With `call_keep_gprs`, proven-preserved GPR locals stay
++live instead. The compiler may keep them in native callee-saved registers.
++
++Inputs are still synchronized; guest prologues can observe their saved-register
++stack slots. Written GPRs and ESP are still reloaded. SIMD/MMX, tail calls,
++indirect calls and fixed/unknown callees keep the existing policy. Host overrides
++and SEH functions are still excluded by the ordinary summary eligibility rules.
++
++## Choosing callers
++
++Inspect the compiled target assembly, then measure a representative workload.
++Fewer source-level ctx loads can increase host spills. Do not enable this
++globally on the strength of a few functions or unweighted instruction counts.
++
++In an extracted Cortex-A57/O2 SC3 sample, sub_00235433 changed from 2,772 to
++2,741 instructions and 234 to 207 host stack memory instructions. Conversely,
++sub_001B4077 grew from 9,904 to 10,017 instructions and 670 to 760 stack memory
++instructions. These are static counts with frame pointers, not performance gains.
++The caller list supports selecting the former while leaving the latter alone.
++
++## Verification
++
++`harness/recomp_fuzz/test_call_keep_gprs.cpp` exercises synchronization selection:
++preserved/written GPRs, SIMD, ESP, tail calls and unknown/fixed callees. It includes
++the real emitter. Compile it as a host C++20 program with the emitter's Zydis and
++Zycore include directories, `-ffunction-sections -fdata-sections`, and link with
++`-Wl,--gc-sections` to discard unrelated CodeGen members.
++
++Also regenerate with the option disabled and compare every output file against
++the baseline. Run the differential harness over both generated trees, using the
++same summary table and target compiler flags. The harness normalizes some NaN
++behavior and skips fault/timeout/memory-limit trials; a pass does not prove
++universal equivalence or hardware speed. Recheck a real game after selecting
++callers, and retain the compiler, config, workload and timing results.
+diff --git a/tools/recomp/analysis.h b/tools/recomp/analysis.h
+index c113d11..0605563 100644
+--- a/tools/recomp/analysis.h
++++ b/tools/recomp/analysis.h
+@@ -46,6 +46,8 @@ struct Config {
+     bool icall_cache = false;      // indirect calls and jumps through a cache word of their own (x86_icall_site)
+     std::vector<uint32_t> hot_functions;  // emitted together, in this order, in x86_recomp.hot.cpp
+     bool call_summaries = false;   // interprocedural register summaries sync only what a direct call needs (summary.cpp)
++    bool call_keep_gprs = false;   // keep proven-preserved GPR locals across direct calls (requires call_summaries)
++    std::set<uint32_t> call_keep_gpr_functions;  // alternatively enable that policy only in these callers
+     bool flag_liveness = false;    // flags loaded at entry and saved for a tail call only where read (summary.cpp)
+     bool rep_inline = false;       // rep movs/stos on the function's register locals, no context sync
+     std::vector<std::string> native_sources;  // folders of host sources: every sub_XXXXXXXX named there may be replaced
+diff --git a/tools/recomp/codegen_emit.cpp b/tools/recomp/codegen_emit.cpp
+index 3c47273..aef0462 100644
+--- a/tools/recomp/codegen_emit.cpp
++++ b/tools/recomp/codegen_emit.cpp
+@@ -135,7 +135,7 @@ static std::string FoldDisp(const std::string& body) {
+ // they were on some path) and reloads those and the ones it may change; a tail call leaves out the registers its
+ // target always sets without reading.
+ static std::string PromoteRegs(const std::string& body, const std::set<std::string>& hooks, std::string& prologue,
+-                               const std::function<const Summary*(uint32_t)>& sum, size_t* calls) {
++                               const std::function<const Summary*(uint32_t)>& sum, size_t* calls, bool keep_gprs) {
+     bool xmm[8] = {}, mm[8] = {}, gpr[8] = {};
+     bool any = false;
+     for (size_t p = body.find("x86_xmm"); p != std::string::npos; p = body.find("x86_xmm", p + 1))
+@@ -186,11 +186,15 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
+     // the sync of a direct call to a summarised function: the registers it may read or keep go to ctx, and come back
+     // with those it may change. A register that went to ctx comes back even when the callee keeps it: on A64 the
+     // reload is cheaper than holding the value across the call (callee-saved registers run out, and the compiler
+-    // spills it to the host stack instead). One the callee neither reads nor changes stays in its local. esp always
+-    // goes and comes back (it is the callee's stack).
++    // spills it to the host stack instead). call_keep_gprs instead retains proven-preserved GPR locals; its caller
++    // list allows that tradeoff to be chosen per function. One the callee neither reads nor changes stays in its
++    // local. esp always goes and comes back (it is the callee's stack).
+     auto call_sync = [&](const Summary& cs, bool tail, std::string& sv, std::string& ld) {
+         uint32_t sm = tail ? Summary::kAll & ~(cs.must & ~cs.reads) : cs.reads | (cs.writes & ~cs.must);
+-        uint32_t lm = sm | cs.writes;
++        // SIMD locals can require full-width host stack spills across a call.
++        // GPRs may instead stay in native callee-saved registers when the
++        // summary proves that their guest value cannot change.
++        uint32_t lm = (sm & (keep_gprs ? ~0xFFu : ~0u)) | cs.writes;
+         sv.clear();
+         ld = tail ? "" : fz_load;
+         for (auto& p : pieces) {
+@@ -407,7 +411,8 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
+     std::function<const Summary*(uint32_t)> sum;
+     if (sums_on_ && an_.cfg.call_summaries) sum = [this](uint32_t t) { return CallSummary(t); };
+     size_t calls = 0;
+-    body_ = PromoteRegs(body_, hook_names, prologue, sum, &calls);
++    const bool keep_gprs = an_.cfg.call_keep_gprs || an_.cfg.call_keep_gpr_functions.count(entry);
++    body_ = PromoteRegs(body_, hook_names, prologue, sum, &calls, keep_gprs);
+     sync_calls_ += calls;
+     out += prologue;
+     if (x87_static_) out += X87Prologue();
+diff --git a/tools/recomp/main.cpp b/tools/recomp/main.cpp
+index dc79875..f98813c 100644
+--- a/tools/recomp/main.cpp
++++ b/tools/recomp/main.cpp
+@@ -62,6 +62,9 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
+ //     folder) holds one hex address per line, '#' starts a comment
+ //   [xbe] call_summaries = true  a direct call writes back to ctx only the registers its callee may read and reloads
+ //     only those it may change (interprocedural summaries, summary.cpp)
++//   [xbe] call_keep_gprs = true or [caller, ...]  keep GPR locals that a direct callee is proven to preserve;
++//     SIMD registers keep the normal reload policy. Requires call_summaries. Default false. Use a caller list
++//     to avoid functions where longer live ranges increase host stack spills. No new ABI assumptions.
+ //   [xbe] native_sources = ["src", ...]  host source folders (from the game folder): a function any of them names as
+ //     sub_XXXXXXXX may be replaced by a host function and is never summarised
+ //   [xbe] flag_liveness = true  a function loads at entry only the flags it may read before writing, a tail call saves
+@@ -127,6 +130,26 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
+         }
+     }
+     if (auto v = t["xbe"]["call_summaries"].value<bool>()) cfg.call_summaries = *v;
++    if (auto keep = t["xbe"]["call_keep_gprs"]) {
++        if (auto v = keep.value<bool>()) cfg.call_keep_gprs = *v;
++        else if (auto a = keep.as_array()) {
++            for (auto& item : *a) {
++                auto v = item.value<int64_t>();
++                if (!v || *v < 0 || uint64_t(*v) > UINT32_MAX) {
++                    std::fprintf(stderr, "%s: [xbe] call_keep_gprs: expected 32-bit caller addresses\n", path.string().c_str());
++                    return false;
++                }
++                cfg.call_keep_gpr_functions.insert(uint32_t(*v));
++            }
++        } else {
++            std::fprintf(stderr, "%s: [xbe] call_keep_gprs: expected a bool or caller address array\n", path.string().c_str());
++            return false;
++        }
++    }
++    if ((cfg.call_keep_gprs || !cfg.call_keep_gpr_functions.empty()) && !cfg.call_summaries) {
++        std::fprintf(stderr, "%s: [xbe] call_keep_gprs requires call_summaries\n", path.string().c_str());
++        return false;
++    }
+     if (auto v = t["xbe"]["flag_liveness"].value<bool>()) cfg.flag_liveness = *v;
+     if (auto v = t["xbe"]["rep_inline"].value<bool>()) cfg.rep_inline = *v;
+     if (auto a = t["xbe"]["native_sources"].as_array())
+-- 
+2.53.0
+

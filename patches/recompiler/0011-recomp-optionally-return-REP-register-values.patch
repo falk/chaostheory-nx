@@ -1,0 +1,509 @@
+From 722d7e773598aa5f96309ce8bc25f694a44d12e0 Mon Sep 17 00:00:00 2001
+From: falk <30613+falk@users.noreply.github.com>
+Date: Thu, 29 Oct 2026 00:59:51 +0100
+Subject: [PATCH] recomp: optionally return REP register values
+
+---
+ harness/recomp_fuzz/test_rep_value.cpp        | 143 ++++++++++++++++++
+ harness/recomp_fuzz/test_rep_value_codegen.py | 125 +++++++++++++++
+ runtime/cpu/x86_ops.h                         |  17 +++
+ tools/recomp/REP_VALUE.md                     |  82 ++++++++++
+ tools/recomp/analysis.h                       |   2 +
+ tools/recomp/codegen_int.cpp                  |  12 +-
+ tools/recomp/main.cpp                         |  23 +++
+ 7 files changed, 401 insertions(+), 3 deletions(-)
+ create mode 100644 harness/recomp_fuzz/test_rep_value.cpp
+ create mode 100644 harness/recomp_fuzz/test_rep_value_codegen.py
+ create mode 100644 tools/recomp/REP_VALUE.md
+
+diff --git a/harness/recomp_fuzz/test_rep_value.cpp b/harness/recomp_fuzz/test_rep_value.cpp
+new file mode 100644
+index 0000000..ca3c5cc
+--- /dev/null
++++ b/harness/recomp_fuzz/test_rep_value.cpp
+@@ -0,0 +1,143 @@
++#include "cpu/x86_ops.h"
++#include <array>
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <sys/mman.h>
++
++// Byte accesses through volatile pointers force the oracle to read an entire
++// x86 element before writing it, including overlaps within one element.
++static void Oracle(uint8_t* base, uint32_t& di, uint32_t& si, uint32_t& cx, uint32_t df, unsigned w) {
++    volatile uint8_t* mem = base;
++    while (cx) {
++        uint8_t element[4];
++        for (unsigned k = 0; k < w; ++k) element[k] = mem[uint64_t(si) + k];
++        for (unsigned k = 0; k < w; ++k) mem[uint64_t(di) + k] = element[k];
++        si += df ? -w : w;
++        di += df ? -w : w;
++        --cx;
++    }
++}
++
++__attribute__((noinline)) static X86RepMovsResult OutOfLine(
++    uint8_t* base, uint32_t di, uint32_t si, uint32_t cx, uint32_t df, uint32_t w, bool small) {
++    return small ? x86_rep_movsv_small(base, di, si, cx, df, w) : x86_rep_movsv(base, di, si, cx, df, w);
++}
++
++template<unsigned N, unsigned W> static void Cases(size_t& cases) {
++    for (uint32_t df : {0u, 1u, 0x80000000u})
++        for (int shift = -68; shift <= 68; ++shift)
++            for (unsigned align = 0; align < 4; ++align) {
++                std::array<uint8_t, 2048> seed;
++                for (size_t i = 0; i < seed.size(); ++i) seed[i] = uint8_t(i * 37 + i / 7);
++                auto expected = seed;
++                uint32_t es = 768 + align, ed = es + shift, ec = N;
++                Oracle(expected.data(), ed, es, ec, df, W);
++                for (unsigned mode = 0; mode < 8; ++mode) {
++                    auto actual = seed;
++                    uint32_t si = 768 + align, di = si + shift, cx = N;
++                    // Prevent constant propagation to also exercise delegation.
++                    if (mode == 1) { volatile uint32_t runtime_count = N; cx = runtime_count; }
++                    if (mode < 2) x86_rep_movsl_small(actual.data(), di, si, cx, df, W);
++                    else if (mode == 2) x86_rep_movsl(actual.data(), di, si, cx, df, W);
++                    else if (mode == 3) {
++                        X86Context ctx{}; ctx.esi = si; ctx.edi = di; ctx.ecx = cx; ctx.df = df;
++                        x86_rep_movs(ctx, actual.data(), W);
++                        si = ctx.esi; di = ctx.edi; cx = ctx.ecx;
++                    } else {
++                        auto result = mode & 1 ? OutOfLine(actual.data(), di, si, cx, df, W, mode >= 6)
++                            : mode < 6 ? x86_rep_movsv(actual.data(), di, si, cx, df, W)
++                                       : x86_rep_movsv_small(actual.data(), di, si, cx, df, W);
++                        di = result.edi; si = result.esi; cx = 0;
++                    }
++                    assert(actual == expected && si == es && di == ed && cx == ec);
++                    ++cases;
++                }
++            }
++}
++template<unsigned N> static void Widths(size_t& n) { Cases<N, 1>(n); Cases<N, 2>(n); Cases<N, 4>(n); }
++
++// Sparse 4-GB guest space: touch only its first/last pages. No large physical
++// allocation; verify actual pointer wrap between copied elements.
++template<unsigned W> static void Wrap(uint8_t* base, uint32_t df, bool destination) {
++    constexpr uint64_t end = 0x100000000ull;
++    std::array<uint8_t, 256> lo, hi;
++    for (unsigned i = 0; i < 256; ++i) { lo[i] = uint8_t(i * 37); hi[i] = uint8_t(i * 19); }
++    auto init = [&] { std::memcpy(base, lo.data(), 256); std::memcpy(base + end - 256, hi.data(), 256); };
++    uint32_t si = df ? W : uint32_t(end - W), di = 128, cx = 3;
++    if (destination) std::swap(si, di);
++    init();
++    Oracle(base, di, si, cx, df, W);
++    std::array<uint8_t, 256> elo, ehi;
++    std::memcpy(elo.data(), base, 256); std::memcpy(ehi.data(), base + end - 256, 256);
++    uint32_t es = si, ed = di;
++    init(); si = df ? W : uint32_t(end - W); di = 128; cx = 3;
++    if (destination) std::swap(si, di);
++    auto result = x86_rep_movsv(base, di, si, cx, df, W);
++    di = result.edi; si = result.esi; cx = 0;
++    assert(si == es && di == ed && cx == 0);
++    assert(!std::memcmp(base, elo.data(), 256) && !std::memcmp(base + end - 256, ehi.data(), 256));
++}
++
++template<unsigned W> static void FillWrap(uint8_t* base, uint32_t df) {
++    constexpr uint64_t end = 0x100000000ull;
++    std::array<uint8_t, 256> lo, hi;
++    lo.fill(0x5A); hi.fill(0xA5);
++    auto init = [&] { std::memcpy(base, lo.data(), lo.size()); std::memcpy(base + end - hi.size(), hi.data(), hi.size()); };
++    init();
++    uint32_t di = df ? W : uint32_t(end - W), expected = di;
++    volatile uint8_t* bytes = base;
++    constexpr uint32_t value = 0xFEEDBEEF;
++    for (unsigned i = 0; i < 3; ++i) {
++        for (unsigned k = 0; k < W; ++k) bytes[uint64_t(expected) + k] = uint8_t(value >> (8*k));
++        expected += df ? -W : W;
++    }
++    std::array<uint8_t, 256> elo, ehi;
++    std::memcpy(elo.data(), base, 256); std::memcpy(ehi.data(), base + end - 256, 256);
++    init();
++    assert(x86_rep_stosv(base, di, 3, value, df, W) == expected);
++    assert(!std::memcmp(base, elo.data(), 256) && !std::memcmp(base + end - 256, ehi.data(), 256));
++}
++
++static void Fills() {
++    size_t cases = 0;
++    for (unsigned w : {1u, 2u, 4u}) for (uint32_t n = 0; n < 40; ++n)
++      for (uint32_t df : {0u, 1u, 0x80000000u}) for (unsigned align = 0; align < 4; ++align)
++      for (uint32_t value : {0u, 0xFFFFFFFFu, 0xFEEDBEEFu, 0x12121212u, 0x00FF00FFu}) {
++        std::array<uint8_t, 2048> expected, actual;
++        expected.fill(0x5A); actual = expected;
++        uint32_t ed = 768 + align;
++        volatile uint8_t* bytes = expected.data();
++        for (uint32_t i = 0; i < n; ++i) {
++            for (unsigned k = 0; k < w; ++k) bytes[uint64_t(ed) + k] = uint8_t(value >> (8*k));
++            ed += df ? -w : w;
++        }
++        auto di = x86_rep_stosv(actual.data(), 768 + align, n, value, df, w);
++        assert(di == ed && actual == expected); ++cases;
++    }
++    std::printf("rep_value STOS: %zu independent fill-oracle cases passed\n", cases);
++}
++int main() {
++    Fills();
++    size_t cases = 0;
++    Widths<0>(cases); Widths<1>(cases); Widths<2>(cases); Widths<3>(cases);
++    Widths<7>(cases); Widths<16>(cases); Widths<17>(cases); Widths<31>(cases); Widths<64>(cases);
++    uint32_t si = 0xFFFFFFFFu, di = 0xFFFFFFFFu, cx = 0;
++    auto empty = x86_rep_movsv(nullptr, di, si, cx, 1, 4);
++    assert(empty.edi == di && empty.esi == si);
++    empty = x86_rep_movsv_small(nullptr, di, si, cx, 0, 1);
++    assert(empty.edi == di && empty.esi == si);
++    assert(x86_rep_stosv(nullptr, di, cx, 0xDEADBEEF, 1, 4) == di);
++    assert(si == 0xFFFFFFFFu && di == si && cx == 0);
++    auto* base = static_cast<uint8_t*>(mmap(nullptr, 0x100000000ull, PROT_READ | PROT_WRITE,
++                                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
++    assert(base != MAP_FAILED);
++    for (uint32_t df : {0u, 1u}) for (bool destination : {false, true}) {
++        Wrap<1>(base, df, destination); Wrap<2>(base, df, destination); Wrap<4>(base, df, destination);
++    }
++    for (uint32_t df : {0u, 1u, 0x80000000u}) {
++        FillWrap<1>(base, df); FillWrap<2>(base, df); FillWrap<4>(base, df);
++    }
++    assert(!munmap(base, 0x100000000ull));
++    std::printf("rep_value MOVS: %zu overlap/direction/count cases; null zero-count and 21 sparse MOVS/STOS 4-GB wraps passed\n", cases);
++}
+diff --git a/harness/recomp_fuzz/test_rep_value_codegen.py b/harness/recomp_fuzz/test_rep_value_codegen.py
+new file mode 100644
+index 0000000..4665b01
+--- /dev/null
++++ b/harness/recomp_fuzz/test_rep_value_codegen.py
+@@ -0,0 +1,125 @@
++#!/usr/bin/env python3
++"""End-to-end REP value fixture; requires only xbe_recomp and a C++ compiler."""
++import argparse
++from pathlib import Path
++import shlex
++import struct
++import subprocess
++
++p = argparse.ArgumentParser(description=__doc__)
++p.add_argument('--tool', type=Path, required=True)
++p.add_argument('--out', type=Path, required=True)
++p.add_argument('--cxx', default='/usr/bin/clang++')
++p.add_argument('--runner', default='')
++p.add_argument('--sanitize', action='store_true')
++a = p.parse_args()
++a.out = a.out.resolve()
++a.out.mkdir(parents=True, exist_ok=True)
++here = Path(__file__).resolve().parent
++# MOVS and STOS in all widths; the first MOVS has a fixed count of seven.
++# No title binaries or assembler needed.
++code = bytes.fromhex('B907000000 F3A5 C3 66F3A5 C3 F3A4 C3 F3AB C3 66F3AB C3 F3AA C3')
++entries = [0x11000, 0x11008, 0x1100C, 0x1100F, 0x11012, 0x11016]
++header = bytearray(0x1000)
++header[:4] = b'XBEH'
++for off, value in {0x104:0x10000, 0x108:0x1000, 0x10c:0x10000,
++                   0x118:0x10200, 0x11c:1, 0x120:0x10300,
++                   0x128:0x11000 ^ 0xa8fc57ab, 0x158:0x15000 ^ 0x5b6d40b6,
++                   0x300:4, 0x304:0x11000, 0x308:len(code), 0x30c:0x1000,
++                   0x310:len(code), 0x314:0x10380}.items():
++    struct.pack_into('<I', header, off, value)
++header[0x380:0x386] = b'.text\0'
++(a.out/'fixture.xbe').write_bytes(header + code)
++common = f'''[xbe]
++path="{a.out}/fixture.xbe"
++partitions=1
++rep_inline=true
++gap_fill=false
++pointer_seeds=false
++code_sections=[".text"]
++[functions]
++"0x11008"="words"
++"0x1100C"="bytes"
++"0x1100F"="fill_dwords"
++"0x11012"="fill_words"
++"0x11016"="fill_bytes"
++'''
++def generate(name, text, ok=True):
++    cfg = a.out/f'{name}.toml'
++    cfg.write_text(text.replace('[xbe]', f'[xbe]\nout="{a.out/name}"'))
++    result = subprocess.run([str(a.tool.resolve()), str(cfg)], capture_output=True, text=True)
++    assert (result.returncode == 0) == ok, result.stderr
++    if not ok: assert 'rep_value' in result.stderr
++    return a.out/name
++
++wraps = []
++for mode in ['off', 'on', 'on_small']:
++    option = f'rep_value={str(mode!="off").lower()}' + ('\nrep_small=true' if mode=='on_small' else '')
++    gen = generate(mode, common.replace('[xbe]', '[xbe]\n'+option))
++    body = (gen/'x86_recomp.0.cpp').read_text()
++    assert body.count('x86_rep_movsv(') == (3 if mode=='on' else 0)
++    assert body.count('x86_rep_movsv_small(') == (3 if mode=='on_small' else 0)
++    assert body.count('x86_rep_stosv(') == (3 if mode!='off' else 0)
++    if mode=='off':
++        old = body
++        plain = generate('omitted', common)
++        assert (plain/'x86_recomp.0.cpp').read_text() == old
++    pre = '#include "cpu/x86_ops.h"\n#undef X86_WEAK_ALIAS\n#define X86_WEAK_ALIAS(name, impl)\n'
++    for addr in entries:
++        pre += f'#define sub_{addr:08X} {mode}_sub_{addr:08X}\n#define __imp__sub_{addr:08X} {mode}_imp_{addr:08X}\n'
++    wrap = a.out/f'{mode}.cpp'
++    wrap.write_text(pre + f'#include "{gen}/x86_recomp.0.cpp"\n')
++    wraps.append(str(wrap))
++generate('bad-type', common.replace('rep_inline=true', 'rep_inline=true\nrep_value="yes"'), False)
++generate('bad-dependency', common.replace('rep_inline=true', 'rep_inline=false\nrep_value=true'), False)
++generate('bad-array', common.replace('rep_inline=true', 'rep_inline=true\nrep_value=[-1]'), False)
++for bad in ['[0x100000000]', '[true]', '[1.5]', '1', '{}']:
++    generate('bad-'+str(len(bad)), common.replace('rep_inline=true', 'rep_inline=true\nrep_value='+bad), False)
++selected = generate('selected', common.replace('rep_inline=true', 'rep_inline=true\nrep_value=[0x11000]'))
++selected_body = (selected/'x86_recomp.0.cpp').read_text()
++assert selected_body.count('x86_rep_movsv(') == 1
++assert selected_body.count('x86_rep_stosv(') == 0
++fill = generate('fill-selected', common.replace('rep_inline=true', 'rep_inline=true\nrep_value=[0x1100F]'))
++assert (fill/'x86_recomp.0.cpp').read_text().count('x86_rep_stosv(') == 1
++assert (fill/'x86_recomp.0.cpp').read_text().count('x86_rep_movsv(') == 0
++fragment = a.out/'fragment.toml'
++fragment.write_text('[xbe]\nrep_value=[0x11000]\n')
++for enabled in [True, False]:
++    text = f'includes=["{fragment}"]\n' + common
++    if not enabled: text = text.replace('rep_inline=true', 'rep_inline=false\nrep_value=false')
++    included = generate(f'included-{enabled}', text)
++    assert (included/'x86_recomp.0.cpp').read_text().count('x86_rep_movsv(') == int(enabled)
++runner = a.out/'runner.cpp'
++declarations = ''.join(f'extern "C" void {mode}_imp_{addr:08X}(X86Context&,uint8_t*);\n'
++                       for mode in ['off', 'on', 'on_small'] for addr in entries)
++rows = ','.join('{'+f'off_imp_{addr:08X},{mode}_imp_{addr:08X}'+'}' for addr in entries for mode in ['on','on_small'])
++runner.write_text('''#include "cpu/x86_ops.h"
++#include <array>
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++''' + declarations + '''
++int main() {
++    X86Func* versions[][2] = {''' + rows + '''};
++    unsigned cases=0;
++    for (auto& v:versions) for(unsigned n=0;n<32;++n) for(uint32_t df:{0u,1u,0x80000000u})
++      for(int delta=-31;delta<=31;++delta) for(unsigned align=0;align<4;++align) {
++        std::array<uint8_t,2048> ma,mb;
++        for(unsigned i=0;i<ma.size();++i) ma[i]=uint8_t(i*37+i/7);
++        mb=ma;
++        X86Context ca; for(unsigned i=0;i<sizeof ca;++i) reinterpret_cast<unsigned char*>(&ca)[i]=uint8_t(i*53+17); ca.esp=1024;ca.esi=768+align;ca.edi=ca.esi+delta;ca.ecx=n;ca.df=df;
++        ca.eax=n%3==0 ? 0x12121212 : n%3==1 ? 0x00FF00FF : 0xFEEDBEEF;ca.cf=1;ca.pf=1;ca.of=1;
++        X86Context cb=ca;
++        v[0](ca,ma.data());v[1](cb,mb.data());
++        assert(!std::memcmp(&ca,&cb,sizeof ca) && ma==mb);
++        assert(cb.ecx==0 && cb.esp==1028 && cb.df==df);
++        ++cases;
++      }
++    std::printf("rep_value codegen: %u full-context/memory comparisons and config validation passed\\n",cases);
++}
++''')
++cmd = shlex.split(a.cxx) + ['-std=gnu++20', '-O2', '-fno-strict-aliasing', '-I'+str(here.parent.parent/'runtime')]
++if a.sanitize: cmd += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
++exe = a.out/'test'
++subprocess.run(cmd+[str(runner)]+wraps+['-o', str(exe)], check=True)
++subprocess.run(shlex.split(a.runner)+[str(exe)], check=True)
+diff --git a/runtime/cpu/x86_ops.h b/runtime/cpu/x86_ops.h
+index 0616a74..af87d79 100644
+--- a/runtime/cpu/x86_ops.h
++++ b/runtime/cpu/x86_ops.h
+@@ -578,6 +578,18 @@ inline void x86_rep_movsl_small(uint8_t* base, uint32_t& edi, uint32_t& esi, uin
+     x86_rep_movsl(base, edi, esi, ecx, df, w);
+ }
+ 
++// Value interface: keep generated caller register locals from escaping when
++// the compiler chooses an out-of-line REP helper. ECX is zero on normal return.
++struct X86RepMovsResult { uint32_t edi, esi; };
++inline X86RepMovsResult x86_rep_movsv(uint8_t* base, uint32_t edi, uint32_t esi, uint32_t ecx, uint32_t df, uint32_t w) {
++    x86_rep_movsl(base, edi, esi, ecx, df, w);
++    return {edi, esi};
++}
++inline X86RepMovsResult x86_rep_movsv_small(uint8_t* base, uint32_t edi, uint32_t esi, uint32_t ecx, uint32_t df, uint32_t w) {
++    x86_rep_movsl_small(base, edi, esi, ecx, df, w);
++    return {edi, esi};
++}
++
+ inline void x86_rep_stosl(uint8_t* base, uint32_t& edi, uint32_t& ecx, uint32_t eax, uint32_t df, uint32_t w) {
+     uint32_t n = ecx;
+     if (!n) return;
+@@ -605,3 +617,8 @@ inline void x86_rep_stosl(uint8_t* base, uint32_t& edi, uint32_t& ecx, uint32_t
+     edi = t;
+     ecx = 0;
+ }
++
++inline uint32_t x86_rep_stosv(uint8_t* base, uint32_t edi, uint32_t ecx, uint32_t eax, uint32_t df, uint32_t w) {
++    x86_rep_stosl(base, edi, ecx, eax, df, w);
++    return edi;
++}
+diff --git a/tools/recomp/REP_VALUE.md b/tools/recomp/REP_VALUE.md
+new file mode 100644
+index 0000000..92ccb43
+--- /dev/null
++++ b/tools/recomp/REP_VALUE.md
+@@ -0,0 +1,82 @@
++# Value-return REP helpers
++
++```toml
++[xbe]
++rep_inline = true
++rep_value = [0x001B4077, 0x001F45E5, 0x001851D5] # SC3 example: caller functions
++```
++
++`rep_value = true` selects every caller; omission, false or an empty list keeps
++previous code generation. The option requires `rep_inline`. Only booleans or
++arrays of unsigned 32-bit integer addresses are accepted. A parent setting
++replaces an included setting, including an address list.
++
++Selected REP MOVS calls pass EDI, ESI and ECX by value and return EDI/ESI in a
++two-word aggregate. Selected REP STOS returns EDI. Generated code sets ECX to
++zero on normal return. These helpers delegate to the existing implementations:
++width, direction (including non-boolean DF), element ordering, destructive
++partial overlap and unsigned address wrap stay the same. Zero count touches no
++memory. The generated registers are distinct locals or distinct context fields.
++This changes runtime helper interfaces, without an assumption about the guest
++calling convention or a change to generated game-function signatures.
++
++When Clang leaves a reference-based helper out of line, its caller register
++locals need addressable storage. The value interface lets them remain scalar
++values across that call. It can reduce stack traffic throughout a large caller,
++not just at the REP instruction. It is not guaranteed to improve every caller.
++`rep_small` can be combined with this option; MOVS then uses the short-copy
++helper through the value interface. Measure that combination independently.
++
++## Checks without game assets
++
++```sh
++clang++ -std=gnu++20 -O2 -fno-strict-aliasing -fsanitize=address,undefined \
++  -I runtime harness/recomp_fuzz/test_rep_value.cpp -o /tmp/rep-value
++ASAN_OPTIONS=detect_leaks=0 /tmp/rep-value
++python3 harness/recomp_fuzz/test_rep_value_codegen.py \
++  --tool /path/to/xbe_recomp --out /tmp/rep-value-codegen --sanitize
++python3 harness/recomp_fuzz/test_rep_value_codegen.py \
++  --tool /path/to/xbe_recomp --out /tmp/rep-value-codegen-a64 \
++  --cxx 'clang++ --target=aarch64-linux-gnu' \
++  --runner 'qemu-aarch64 -L /usr/aarch64-linux-gnu'
++```
++
++The helper test checks 355,104 MOVS overlap/direction/count cases (including
++old helpers and direct/out-of-line value returns), 7,200 independent STOS
++byte-oracle cases, null zero-count calls and 21 sparse 4-GB wrap cases. The
++fixture compares 290,304 complete contexts and memory images for MOVS/STOS in
++all three widths, fixed/runtime counts, and both ordinary/short-copy value
++interfaces. It also checks selection, include overrides and malformed settings.
++
++Both game defaults regenerate byte-identically (148 SC3 and 72 BLACK files).
++Enabling all callers changes only REP helper statements: 1,786 MOVS and 888
++STOS sites in SC3; 721 MOVS and 369 STOS sites in BLACK. Summaries are unchanged.
++These are static sites, not execution counts.
++
++## Static Cortex-A57/O2 probe
++
++Clang 21 compilation of 1,344 SC3 hot functions changes instruction totals
++453,640 to 452,712 and explicit SP/FP memory instructions 20,175 to 19,311.
++16 functions shrink and 15 grow. Two BLACK partitions (601 functions, chosen
++for REP sites rather than measured hotness) change 67,985 to 67,975 instructions
++and 2,622 to 2,627 SP/FP accesses. Four functions shrink and eight grow.
++
++Selected examples, instructions / explicit SP/FP memory instructions:
++
++| Caller | Before | After |
++| --- | ---: | ---: |
++| SC3 001B4077 | 9,904 / 670 | 9,411 / 313 |
++| SC3 001F45E5 | 2,820 / 397 | 2,594 / 202 |
++| SC3 001851D5 | 1,011 / 92 | 945 / 32 |
++| BLACK 001FE450 | 1,185 / 42 | 1,163 / 35 |
++
++Use caller lists. These are unweighted static counts, including saves/restores,
++not executed spill counts or hardware timings. Validate the port's linked
++output and gameplay before hardware A/B timing. The option stays off by default.
++
++AArch64/QEMU differential checks also cover all 163 changed generated bodies
++in the SC3 hot partitions and all 35 changed bodies in the two BLACK partitions.
++SC3 produced 1,172 usable comparisons with zero differences and 132 excluded
++trials; BLACK produced 518 with zero differences and 42 excluded. Faults,
++timeouts and memory-limit trials are excluded; normalized inputs/NaNs and
++stubbed callees limit this check. It is not whole-game equivalence or timing.
+diff --git a/tools/recomp/analysis.h b/tools/recomp/analysis.h
+index 5d17d3b..f871674 100644
+--- a/tools/recomp/analysis.h
++++ b/tools/recomp/analysis.h
+@@ -56,6 +56,8 @@ struct Config {
+     bool rep_inline = false;       // rep movs/stos on the function's register locals, no context sync
+     bool rep_small = false;        // short element-copy lowering when the C++ compiler proves a count <= 16
+     std::set<uint32_t> rep_small_functions;  // alternatively enable only in these caller functions
++    bool rep_value = false;        // value-return REP helpers avoid address-taken caller register locals
++    std::set<uint32_t> rep_value_functions;
+     std::vector<std::string> native_sources;  // folders of host sources: every sub_XXXXXXXX named there may be replaced
+     std::set<uint32_t> native;     // ...the functions found there (main.cpp)
+     std::multimap<uint32_t, Hook> hooks;
+diff --git a/tools/recomp/codegen_int.cpp b/tools/recomp/codegen_int.cpp
+index ef56483..6d8e4f8 100644
+--- a/tools/recomp/codegen_int.cpp
++++ b/tools/recomp/codegen_int.cpp
+@@ -538,13 +538,19 @@ bool CodeGen::EmitString(uint32_t va, const ZydisDecodedInstruction& in, const Z
+                              T.c_str(), T.c_str(), w * 8 - 1, w * 8 - 1);
+     std::string s;
+     bool inl = an_.cfg.rep_inline;  // on the register locals, no context sync (x86_ops.h)
++    bool value = an_.cfg.rep_value || an_.cfg.rep_value_functions.count(entry_);
+     if (!std::strcmp(kind, "movs")) {
+-        if (rep && inl) s = F("%s(base, ctx.edi, ctx.esi, ctx.ecx, ctx.df, %u);",
+-                             an_.cfg.rep_small || an_.cfg.rep_small_functions.count(entry_) ? "x86_rep_movsl_small" : "x86_rep_movsl", w);
++        bool small = an_.cfg.rep_small || an_.cfg.rep_small_functions.count(entry_);
++        if (rep && inl && value)
++            s = F("auto rep = %s(base, ctx.edi, ctx.esi, ctx.ecx, ctx.df, %u); ctx.edi = rep.edi; ctx.esi = rep.esi; ctx.ecx = 0;",
++                  small ? "x86_rep_movsv_small" : "x86_rep_movsv", w);
++        else if (rep && inl) s = F("%s(base, ctx.edi, ctx.esi, ctx.ecx, ctx.df, %u);",
++                                 small ? "x86_rep_movsl_small" : "x86_rep_movsl", w);
+         else if (rep) s = F("x86_rep_movs(ctx, base, %u);", w);
+         else s = F("%s %s(ctx.edi) = %s(ctx.esi); ctx.esi += d; ctx.edi += d;", step.c_str(), M.c_str(), M.c_str());
+     } else if (!std::strcmp(kind, "stos")) {
+-        if (rep && inl) s = F("x86_rep_stosl(base, ctx.edi, ctx.ecx, ctx.eax, ctx.df, %u);", w);
++        if (rep && inl && value) s = F("ctx.edi = x86_rep_stosv(base, ctx.edi, ctx.ecx, ctx.eax, ctx.df, %u); ctx.ecx = 0;", w);
++        else if (rep && inl) s = F("x86_rep_stosl(base, ctx.edi, ctx.ecx, ctx.eax, ctx.df, %u);", w);
+         else if (rep) s = F("x86_rep_stos(ctx, base, %u);", w);
+         else s = F("%s %s(ctx.edi) = (%s)ctx.eax; ctx.edi += d;", step.c_str(), M.c_str(), T.c_str());
+     } else if (!std::strcmp(kind, "lods")) {
+diff --git a/tools/recomp/main.cpp b/tools/recomp/main.cpp
+index aa0f874..efbaaab 100644
+--- a/tools/recomp/main.cpp
++++ b/tools/recomp/main.cpp
+@@ -77,6 +77,7 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
+ //     only the flags its target may read
+ //   [xbe] rep_inline = true  rep movs and rep stos work on the function's register locals (no context sync around
+ //     them)
++//   [xbe] rep_value = true or [caller, ...]  value-return MOVS/STOS helpers instead of address-taken caller locals;
+ //   [xbe] rep_small = true or [caller, ...]  short element copies for compile-time-known REP MOVS counts <= 16;
+ //     requires rep_inline. A list avoids callers where host register pressure increases spills.
+ //   [abi] name = ["esi", "stack", ...]  where a [symbols] function takes each API argument when the image does not
+@@ -205,6 +206,24 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
+             return false;
+         }
+     }
++    if (auto node = t["xbe"]["rep_value"]) {
++        cfg.rep_value = false;
++        cfg.rep_value_functions.clear();
++        if (node.is_boolean()) cfg.rep_value = *node.value<bool>();
++        else if (auto a = node.as_array()) {
++            for (const auto& item : *a) {
++                auto v = item.value<int64_t>();
++                if (!item.is_integer() || !v || *v < 0 || uint64_t(*v) > UINT32_MAX) {
++                    std::fprintf(stderr, "%s: [xbe] rep_value: expected 32-bit caller addresses\n", path.string().c_str());
++                    return false;
++                }
++                cfg.rep_value_functions.insert(uint32_t(*v));
++            }
++        } else {
++            std::fprintf(stderr, "%s: [xbe] rep_value: expected a bool or caller address array\n", path.string().c_str());
++            return false;
++        }
++    }
+     if (auto a = t["xbe"]["native_sources"].as_array())
+         for (auto& i : *a)
+             if (auto s = i.value<std::string>()) cfg.native_sources.push_back(*s);
+@@ -359,6 +378,10 @@ int main(int argc, char** argv) {
+         std::fprintf(stderr, "%s: [xbe] rep_small requires rep_inline\n", cfg_path.string().c_str());
+         return 1;
+     }
++    if ((cfg.rep_value || !cfg.rep_value_functions.empty()) && !cfg.rep_inline) {
++        std::fprintf(stderr, "%s: [xbe] rep_value requires rep_inline\n", cfg_path.string().c_str());
++        return 1;
++    }
+     for (auto& [name, locs] : cfg.abi)
+         if (!cfg.symbols.count(name)) {
+             std::fprintf(stderr, "%s: [abi] %s is not a [symbols] name\n", args[0].c_str(), name.c_str());
+-- 
+2.53.0
+

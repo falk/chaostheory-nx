@@ -1,0 +1,5 @@
+# Optional fragment for SDK patch 11. Caller selection from Cortex-A57/O2 output;
+# static reductions do not establish a hardware speedup. Does not enable rep_small.
+[xbe]
+rep_inline = true
+rep_value = [0x001B4077, 0x001F45E5, 0x001851D5]

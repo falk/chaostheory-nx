@@ -1,0 +1,432 @@
+diff --git a/harness/recomp_fuzz/ABI_CHECK.md b/harness/recomp_fuzz/ABI_CHECK.md
+new file mode 100644
+index 0000000..f11bcfc
+--- /dev/null
++++ b/harness/recomp_fuzz/ABI_CHECK.md
+@@ -0,0 +1,37 @@
++# Runtime ABI observations
++
++Build the runtime and generated C++ with `-DXBE_CHECK_GUEST_ABI` to check
++indirect dispatch through `x86_icall_fast` and `x86_icall_site`. This is a
++diagnostic build, unsuitable for performance comparisons. The default-off
++dispatch header preprocesses identically to the original.
++
++The checker compares EBX, EBP, ESI and EDI before and after each dispatch and
++records ESP's unsigned difference. Entry is after the caller pushes the return
++address, so a conventional callee returning with `ret N` should have delta
++`4 + N`. It observes rather than repairs context. Exception exits are counted
++separately and rethrow the original exception; their register changes do not
++count as normal-return violations. No guest memory is read by the checker.
++
++Coverage excludes ordinary direct calls, callers invoking cached function
++pointers themselves, and guarded direct-call branches emitted by
++`icall_target`. Use a configuration without such hints when collecting initial
++evidence. This check does not establish that XMM registers are never inputs,
++or that a target observed to preserve a register always does so.
++
++Every 262144 dispatches the runtime emits cumulative `abi-check` snapshots.
++Each includes global calls, returns, throws, changed-register returns, distinct
++targets, dropped records and report failures. Rows include up to 128 targets
++with changed nonvolatile registers or multiple observed stack deltas, plus
++common targets for context. `truncated` explicitly reports omitted issue rows.
++The fixed table holds at most 32768 targets with bounded probing and no
++allocation on the record path. Reporting failures are counted; neither a
++truncated report nor one with drops/failures is a complete exception inventory.
++Logs identify targets, not individual caller PCs. Known SEH/host overrides must
++be classified using the matching generated summaries before interpreting them
++as compiler ABI violations. Constant but unexpected stack cleanup requires
++comparison with decoded `ret N`; it is not classified by the collector.
++
++`test_abi_check.cpp` checks normal/throwing calls, dispatch-table and fallback
++paths, cache misses/hits, stack wraparound, complete context/memory equality,
++individual register masks, permitted volatile changes and bounded storage.
++Compile with the runtime include directory, C++20 and assertions enabled.
+diff --git a/harness/recomp_fuzz/abi_check.py b/harness/recomp_fuzz/abi_check.py
+new file mode 100644
+index 0000000..3a860c0
+--- /dev/null
++++ b/harness/recomp_fuzz/abi_check.py
+@@ -0,0 +1,75 @@
++#!/usr/bin/env python3
++"""Extract complete ABI-check snapshots; join the matching generated summaries."""
++import argparse
++import json
++import re
++
++
++def snapshots(text):
++    pending, complete = {}, []
++    for line in text.splitlines():
++        match = re.search(r"abi-check: (begin|row|end) (.*)", line)
++        if not match:
++            continue
++        kind, tail = match.groups()
++        fields = dict(re.findall(r"(\w+)=(\w+)", tail))
++        data = {k: int(v, 16 if k in ("target", "nv") else 10) for k, v in fields.items()}
++        key = data["snapshot"]
++        if kind == "begin":
++            pending[key] = (data, {})
++        elif key in pending:
++            header, rows = pending[key]
++            if kind == "row":
++                target = data["target"]
++                if target in rows and rows[target] != data:
++                    raise ValueError("conflicting duplicate row")
++                if data["calls"] != data["returns"] + data["throws"]:
++                    raise ValueError("row calls != returns + throws")
++                rows[target] = data
++            else:
++                del pending[key]
++                if len(rows) != header["rows"]:
++                    continue
++                if key != header["returns"] + header["throws"]:
++                    raise ValueError("snapshot calls != returns + throws")
++                complete.append((header, list(rows.values())))
++    return complete
++
++
++def annotate(rows, summaries):
++    result = []
++    for row in rows:
++        row = dict(row)
++        summary = summaries.get(row["target"])
++        row["summary"] = "analyzed" if summary else "fixed-or-unknown"
++        source = ("summary" if summary and summary[5] != "-" else
++                  "decoded-returns" if summary and len(summary) > 6 and summary[6] != "-" else None)
++        expected = int(summary[5 if source == "summary" else 6]) & 0xFFFFFFFF if source else None
++        row["expected_delta"] = expected
++        row["expected_delta_source"] = source
++        row["stack_mismatch"] = bool(row["returns"] and expected is not None and
++                                     (row["min"] != expected or row["max"] != expected))
++        result.append(row)
++    return result
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("log")
++    parser.add_argument("summaries")
++    args = parser.parse_args()
++    with open(args.log) as stream:
++        reports = snapshots(stream.read())
++    if not reports:
++        parser.error("no complete ABI-check snapshot")
++    with open(args.summaries) as stream:
++        summaries = {int(parts[0], 16): parts for line in stream if (parts := line.split())}
++    header, rows = reports[-1]
++    print(json.dumps({"header": header, "rows": annotate(rows, summaries),
++                      "limitations": ["only dispatched indirect calls observed", "sampled targets are not an ABI proof",
++                                      "constant cleanup checked only for printed rows with known summaries",
++                                      "fixed-or-unknown does not identify the exception reason"]}, indent=2))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/harness/recomp_fuzz/test_abi_check.cpp b/harness/recomp_fuzz/test_abi_check.cpp
+new file mode 100644
+index 0000000..d4778dd
+--- /dev/null
++++ b/harness/recomp_fuzz/test_abi_check.cpp
+@@ -0,0 +1,92 @@
++#define XBE_CHECK_GUEST_ABI
++#include "cpu/x86_ops.h"
++#include "cpu/abi_check.h"
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++
++struct Event { uint32_t target, mask, delta; bool threw; };
++static Event event;
++static unsigned records;
++static bool fail;
++struct GuestException { int value; };
++void x86_abi_check_record(uint32_t target, uint32_t mask, uint32_t delta, bool threw) noexcept {
++    event = {target, mask, delta, threw}; ++records;
++}
++static void callee(X86Context& c, uint8_t* base) {
++    c.eax ^= 17; c.ecx ^= 23; c.edx ^= 31;
++    c.ebx ^= 1; c.esi ^= 2; c.edi ^= 4; c.ebp ^= 8;
++    c.esp += 20; base[0] ^= 0x5A;
++    if (fail) throw GuestException{47};
++}
++static X86Func* table[] = {callee};
++X86Func* const* x86_icall_table = table;
++uint32_t x86_icall_lo = 0x1000, x86_icall_count = 1;
++void x86_icall(X86Context& c, uint8_t* b, uint32_t target) {
++    c.last_icall = target; callee(c, b);
++}
++void x86_icall_miss(X86Context& c, uint8_t* b, uint32_t target, uint64_t* site) {
++    const intptr_t d = intptr_t(&callee) - intptr_t(&x86_icall_miss);
++    assert(d && d == int32_t(d));
++    *site = uint64_t(target) << 32 | uint32_t(d);
++    x86_icall(c, b, target);
++}
++int main() {
++    unsigned comparisons = 0;
++    for (unsigned mode = 0; mode < 4; ++mode)
++    for (unsigned throws = 0; throws < 2; ++throws)
++    for (unsigned wrap = 0; wrap < 2; ++wrap) {
++        X86Context a{}, b{};
++        a.esp = wrap ? 0xFFFFFFFCu : 0x10000; b = a;
++        uint8_t ma = 0x83, mb = ma;
++        uint64_t site = 0;
++        const uint32_t target = mode == 1 ? 0xFD000004 : 0x1000;
++        if (mode == 3) { X86Context warm{}; uint8_t mem = 0; fail = false; x86_icall_miss(warm, &mem, target, &site); }
++        fail = throws; records = 0;
++        bool ta = false, tb = false;
++        try {
++            if (mode < 2) x86_icall_fast_unchecked(a, &ma, target);
++            else x86_icall_site_unchecked(a, &ma, target, &site);
++        } catch (const GuestException& e) { assert(e.value == 47); ta = true; }
++        if (mode == 2) site = 0;
++        try {
++            if (mode < 2) x86_icall_fast(b, &mb, target);
++            else x86_icall_site(b, &mb, target, &site);
++        } catch (const GuestException& e) { assert(e.value == 47); tb = true; }
++        assert(ta == tb && !std::memcmp(&a, &b, sizeof a) && ma == mb);
++        assert(records == 1 && event.target == target && event.mask == 0xE8 && event.delta == 20 && event.threw == bool(throws));
++        ++comparisons;
++    }
++    // Volatile changes are observed without being mistaken for an ABI violation.
++    X86Context volatile_ctx{};
++    records = 0;
++    x86_abi_checked_call(volatile_ctx, 0x2000, [&] {
++        volatile_ctx.eax = 1; volatile_ctx.ecx = 2; volatile_ctx.edx = 3;
++        volatile_ctx.xmm[0].u[0] = 4; volatile_ctx.esp += 4;
++    });
++    assert(records == 1 && event.mask == 0 && event.delta == 4 && !event.threw);
++    for (unsigned i = 0; i < 4; ++i) {
++        X86Context c{};
++        uint32_t* regs[] = {&c.ebx, &c.ebp, &c.esi, &c.edi};
++        const uint32_t masks[] = {8, 32, 64, 128};
++        x86_abi_checked_call(c, 0x2000, [&] { *regs[i] ^= 1; });
++        assert(event.mask == masks[i]);
++    }
++    X86ABICheck<4> counts;
++    X86ABICheck<4>::Row changed;
++    assert(!counts.Record(0, 0xE8, 999, true, changed));
++    assert(!counts.Record(0, 0, 4, false, changed));
++    assert(counts.Record(0, 8, 4, false, changed));
++    assert(!counts.Record(0, 8, 4, false, changed));
++    assert(counts.Record(0, 0, 12, false, changed));
++    assert(changed.calls == 5 && changed.returns == 4 && changed.throws == 1);
++    assert(changed.nv_bad == 2 && changed.nv_mask == 8 && changed.other_delta == 1);
++    assert(changed.delta == 4 && changed.min_delta == 4 && changed.max_delta == 12);
++    for (uint32_t i = 1; i <= 4; ++i) counts.Record(i, 0, 4, false, changed);
++    assert(counts.Calls() == 9 && counts.Returns() == 8 && counts.Throws() == 1);
++    assert(counts.NVBad() == 2 && counts.Targets() == 4 && counts.Dropped() == 1);
++    uint64_t stored = 0;
++    for (const auto& row : counts.Rows()) stored += row.calls;
++    assert(stored + counts.Dropped() == counts.Calls());
++    std::printf("ABI checker: %u complete-state dispatch comparisons and bounded collector checks passed\n", comparisons);
++}
+diff --git a/runtime/cpu/abi_check.h b/runtime/cpu/abi_check.h
+new file mode 100644
+index 0000000..fa396cd
+--- /dev/null
++++ b/runtime/cpu/abi_check.h
+@@ -0,0 +1,62 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++// Bounded diagnostic storage. The caller provides synchronization. No allocation
++// occurs on Record; snapshots allocate only when a report is requested.
++template<size_t Capacity = 32768>
++class X86ABICheck {
++    static_assert(Capacity && !(Capacity & (Capacity - 1)));
++public:
++    struct Row {
++        uint32_t target = 0, nv_mask = 0, delta = 0, min_delta = 0, max_delta = 0;
++        uint64_t calls = 0, returns = 0, throws = 0, nv_bad = 0, other_delta = 0;
++    };
++    // Returns a copy so the first issue can be logged after releasing the lock.
++    bool Record(uint32_t target, uint32_t nv_mask, uint32_t delta, bool threw, Row& changed) {
++        ++calls_; returns_ += !threw; throws_ += threw;
++        nv_bad_ += !threw && nv_mask != 0;
++        uint32_t h = target;
++        h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
++        for (size_t probe = 0; probe < std::min(size_t(64), Capacity); ++probe) {
++            Row& row = rows_[(size_t(h) + probe) & (Capacity - 1)];
++            if (row.calls && row.target != target) continue;
++            if (!row.calls) { row.target = target; ++targets_; }
++            ++row.calls;
++            if (threw) { ++row.throws; return false; }
++            const bool first_issue = (!row.nv_bad && nv_mask) || (!row.other_delta && row.returns && delta != row.delta);
++            if (!row.returns) row.delta = row.min_delta = row.max_delta = delta;
++            else {
++                row.other_delta += delta != row.delta;
++                row.min_delta = std::min(row.min_delta, delta);
++                row.max_delta = std::max(row.max_delta, delta);
++            }
++            ++row.returns;
++            row.nv_bad += nv_mask != 0;
++            row.nv_mask |= nv_mask;
++            if (first_issue) changed = row;
++            return first_issue;
++        }
++        ++dropped_;
++        return false;
++    }
++    std::vector<Row> Rows() const {
++        std::vector<Row> rows;
++        rows.reserve(targets_);
++        for (const Row& row : rows_) if (row.calls) rows.push_back(row);
++        return rows;
++    }
++    uint64_t Calls() const { return calls_; }
++    uint64_t Returns() const { return returns_; }
++    uint64_t Throws() const { return throws_; }
++    uint64_t NVBad() const { return nv_bad_; }
++    uint64_t Dropped() const { return dropped_; }
++    size_t Targets() const { return targets_; }
++private:
++    std::array<Row, Capacity> rows_{};
++    uint64_t calls_ = 0, returns_ = 0, throws_ = 0, nv_bad_ = 0, dropped_ = 0;
++    size_t targets_ = 0;
++};
+diff --git a/runtime/cpu/dispatch.cpp b/runtime/cpu/dispatch.cpp
+index 576a3b0..6f91511 100644
+--- a/runtime/cpu/dispatch.cpp
++++ b/runtime/cpu/dispatch.cpp
+@@ -22,6 +22,9 @@
+ #include "core/log.h"
+ #include "cpu/x86_ops.h"
+ #include "cpu/icall_profile.h"
++#ifdef XBE_CHECK_GUEST_ABI
++#include "cpu/abi_check.h"
++#endif
+ #include "kernel/kernel.h"
+ 
+ #ifdef _WIN32
+@@ -79,6 +82,56 @@ Export g_exports[400];
+ X86Func* const* x86_icall_table = nullptr;
+ uint32_t x86_icall_lo = 0, x86_icall_count = 0;
+ 
++#ifdef XBE_CHECK_GUEST_ABI
++void x86_abi_check_record(uint32_t target, uint32_t nv_mask, uint32_t delta, bool threw) noexcept {
++    // No new static TLS. Failed reporting must not replace a guest exception.
++    struct State { std::mutex lock; X86ABICheck<> counts; std::atomic<uint64_t> report_failures{0}; };
++    static State state;
++    try {
++        X86ABICheck<>::Row changed;
++        bool issue;
++        uint64_t calls = 0, returns = 0, throws = 0, bad = 0, dropped = 0;
++        std::vector<X86ABICheck<>::Row> rows;
++        {
++            std::lock_guard lock(state.lock);
++            issue = state.counts.Record(target, nv_mask, delta, threw, changed);
++            if (!(state.counts.Calls() & ((1u << 18) - 1))) {
++                calls = state.counts.Calls(); returns = state.counts.Returns(); throws = state.counts.Throws();
++                bad = state.counts.NVBad(); dropped = state.counts.Dropped(); rows = state.counts.Rows();
++            }
++        }
++        if (issue)
++            LOGR("abi-check: observed target=%08X nv=%02X delta=%u min=%u max=%u", changed.target,
++                 changed.nv_mask, changed.delta, changed.min_delta, changed.max_delta);
++        if (!calls) return;
++        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
++            return a.calls != b.calls ? a.calls > b.calls : a.target < b.target;
++        });
++        const size_t issues = size_t(std::count_if(rows.begin(), rows.end(), [](const auto& r) { return r.nv_bad || r.other_delta; }));
++        std::vector<X86ABICheck<>::Row> selected;
++        for (const auto& row : rows)
++            if ((row.nv_bad || row.other_delta) && selected.size() < 128) selected.push_back(row);
++        const size_t issues_printed = selected.size();
++        for (size_t i = 0; i < std::min(size_t(16), rows.size()); ++i)
++            if (!rows[i].nv_bad && !rows[i].other_delta) selected.push_back(rows[i]);
++        LOGR("abi-check: begin snapshot=%llu returns=%llu throws=%llu nv_bad=%llu targets=%zu dropped=%llu issues=%zu truncated=%zu rows=%zu report_failures=%llu",
++             (unsigned long long)calls, (unsigned long long)returns, (unsigned long long)throws, (unsigned long long)bad,
++             rows.size(), (unsigned long long)dropped, issues, issues - issues_printed, selected.size(),
++             (unsigned long long)state.report_failures.load(std::memory_order_relaxed));
++        for (const auto& row : selected)
++            LOGR("abi-check: row snapshot=%llu target=%08X calls=%llu returns=%llu throws=%llu nv_bad=%llu nv=%02X delta=%u other_delta=%llu min=%u max=%u",
++                 (unsigned long long)calls, row.target, (unsigned long long)row.calls, (unsigned long long)row.returns,
++                 (unsigned long long)row.throws, (unsigned long long)row.nv_bad, row.nv_mask, row.delta,
++                 (unsigned long long)row.other_delta, row.min_delta, row.max_delta);
++        LOGR("abi-check: end snapshot=%llu", (unsigned long long)calls);
++    } catch (...) {
++        state.report_failures.fetch_add(1, std::memory_order_relaxed);
++        // Counters are diagnostic only. The guest's control flow must survive
++        // allocation or logger failures, including while unwinding.
++    }
++}
++#endif
++
+ void x86_icall_profile_record(uint32_t pc, uint32_t target) {
+     // Keep diagnostic state out of the title's static TLS layout. Only the
+     // explicitly instrumented build pays for this lock; never hold it while logging.
+diff --git a/runtime/cpu/x86_ops.h b/runtime/cpu/x86_ops.h
+index a19053c..0616a74 100644
+--- a/runtime/cpu/x86_ops.h
++++ b/runtime/cpu/x86_ops.h
+@@ -98,7 +98,12 @@ X86_HOST_API void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target);
+ // on C++ catch continuations; those, empty slots and targets outside the code go through x86_icall.
+ extern X86_HOST_API X86Func* const* x86_icall_table;
+ extern X86_HOST_API uint32_t x86_icall_lo, x86_icall_count;
+-inline void x86_icall_fast(X86Context& ctx, uint8_t* base, uint32_t target) {
++#ifdef XBE_CHECK_GUEST_ABI
++#define X86_FAST_DISPATCH_NAME x86_icall_fast_unchecked
++#else
++#define X86_FAST_DISPATCH_NAME x86_icall_fast
++#endif
++inline void X86_FAST_DISPATCH_NAME(X86Context& ctx, uint8_t* base, uint32_t target) {
+     uint32_t i = target - x86_icall_lo;
+     if (i < x86_icall_count) {
+         uintptr_t f = reinterpret_cast<uintptr_t>(x86_icall_table[i]);
+@@ -110,6 +115,7 @@ inline void x86_icall_fast(X86Context& ctx, uint8_t* base, uint32_t target) {
+     }
+     x86_icall(ctx, base, target);
+ }
++#undef X86_FAST_DISPATCH_NAME
+ // [xbe] icall_cache: an indirect call site's own cache of its last target, one 64 bit word read and written whole
+ // (relaxed atomics, so threads sharing a site never see half an entry): the guest target in the high half, the host
+ // function in the low half as its offset from x86_icall_miss (never 0; set only for targets within 2 GB of it).
+@@ -130,7 +136,12 @@ void x86_icall_report();
+ #else
+ #define X86_ICALL_COUNT(i) ((void)0)
+ #endif
+-inline void x86_icall_site(X86Context& ctx, uint8_t* base, uint32_t target, uint64_t* site) {
++#ifdef XBE_CHECK_GUEST_ABI
++#define X86_SITE_DISPATCH_NAME x86_icall_site_unchecked
++#else
++#define X86_SITE_DISPATCH_NAME x86_icall_site
++#endif
++inline void X86_SITE_DISPATCH_NAME(X86Context& ctx, uint8_t* base, uint32_t target, uint64_t* site) {
+     uint64_t c = __atomic_load_n(site, __ATOMIC_RELAXED);
+     if (uint32_t(c >> 32) == target && uint32_t(c)) {
+         X86_ICALL_COUNT(0);
+@@ -140,6 +151,30 @@ inline void x86_icall_site(X86Context& ctx, uint8_t* base, uint32_t target, uint
+     }
+     x86_icall_miss(ctx, base, target, site);
+ }
++#undef X86_SITE_DISPATCH_NAME
++#ifdef XBE_CHECK_GUEST_ABI
++// Diagnostic only: no guest-memory reads, repairs, ABI assumptions or changed
++// synchronization. ESP is measured from callee entry, after a CALL's push.
++X86_HOST_API void x86_abi_check_record(uint32_t target, uint32_t nv_mask, uint32_t delta, bool threw) noexcept;
++template<class Invoke>
++inline void x86_abi_checked_call(X86Context& ctx, uint32_t target, Invoke invoke) {
++    const uint32_t bx = ctx.ebx, si = ctx.esi, di = ctx.edi, bp = ctx.ebp, sp = ctx.esp;
++    auto report = [&](bool threw) noexcept {
++        const uint32_t mask = (ctx.ebx != bx ? 0x08u : 0) | (ctx.ebp != bp ? 0x20u : 0) |
++                              (ctx.esi != si ? 0x40u : 0) | (ctx.edi != di ? 0x80u : 0);
++        x86_abi_check_record(target, mask, ctx.esp - sp, threw);
++    };
++    try { invoke(); }
++    catch (...) { report(true); throw; }
++    report(false);
++}
++inline void x86_icall_fast(X86Context& ctx, uint8_t* base, uint32_t target) {
++    x86_abi_checked_call(ctx, target, [&] { x86_icall_fast_unchecked(ctx, base, target); });
++}
++inline void x86_icall_site(X86Context& ctx, uint8_t* base, uint32_t target, uint64_t* site) {
++    x86_abi_checked_call(ctx, target, [&] { x86_icall_site_unchecked(ctx, base, target, site); });
++}
++#endif
+ // Diagnostic builds only emit this wrapper. It observes guest PCs, not ASLR-
+ // dependent host addresses; normal generated code and dispatch remain unchanged.
+ X86_HOST_API void x86_icall_profile_record(uint32_t pc, uint32_t target);

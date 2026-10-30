@@ -1,0 +1,411 @@
+From 4bc7b461479657914ac626a12fac2b92f982d407 Mon Sep 17 00:00:00 2001
+From: falk <30613+falk@users.noreply.github.com>
+Date: Thu, 29 Oct 2026 07:32:46 +0100
+Subject: [PATCH] Invalidate saved-frame proofs when stack addresses can escape
+
+---
+ harness/recomp_fuzz/fixtures/frame_escape.S | 169 ++++++++++++++++++++
+ harness/recomp_fuzz/test_frame_escape.py    |  70 ++++++++
+ tools/recomp/summary.cpp                    |  58 ++++++-
+ 3 files changed, 293 insertions(+), 4 deletions(-)
+ create mode 100644 harness/recomp_fuzz/fixtures/frame_escape.S
+ create mode 100644 harness/recomp_fuzz/test_frame_escape.py
+
+diff --git a/harness/recomp_fuzz/fixtures/frame_escape.S b/harness/recomp_fuzz/fixtures/frame_escape.S
+new file mode 100644
+index 0000000..c82fd4e
+--- /dev/null
++++ b/harness/recomp_fuzz/fixtures/frame_escape.S
+@@ -0,0 +1,169 @@
++.intel_syntax noprefix
++.code32
++.section .text
++.macro export name
++.global \name
++\name:
++.endm
++.macro outer name, callee, result
++export \name
++ call \callee
++ mov eax, \result
++ ret
++.endm
++outer outer_stack, out_stack, ecx
++export out_stack
++ push ecx
++ lea eax, [esp]
++ push eax
++ call write_arg
++ add esp, 4
++ pop ecx
++ ret
++export write_arg
++ mov eax, [esp+4]
++ mov dword ptr [eax], 4
++ ret
++outer outer_eax, out_eax, ecx
++export out_eax
++ push ecx
++ mov eax, esp
++ call write_eax
++ pop ecx
++ ret
++export write_eax
++ mov dword ptr [eax], 4
++ ret
++outer outer_ecx, out_ecx, edx
++export out_ecx
++ push edx
++ mov ecx, esp
++ call write_ecx
++ pop edx
++ ret
++export write_ecx
++ mov dword ptr [ecx], 4
++ ret
++outer outer_edx, out_edx, eax
++export out_edx
++ push eax
++ lea edx, [esp]
++ call write_edx
++ pop eax
++ ret
++export write_edx
++ mov dword ptr [edx], 4
++ ret
++outer outer_indexed, out_indexed, ecx
++export out_indexed
++ push ecx
++ xor edx, edx
++ lea eax, [esp+edx*4]
++ push eax
++ call write_arg
++ add esp, 4
++ pop ecx
++ ret
++outer outer_partial, out_partial, ecx
++export out_partial
++ push ecx
++ xor eax, eax
++ mov ax, sp
++ push eax
++ call write_arg
++ add esp, 4
++ pop ecx
++ ret
++outer outer_simd, out_simd, ecx
++export out_simd
++ push ecx
++ movd xmm0, esp
++ movd eax, xmm0
++ push eax
++ call write_arg
++ add esp, 4
++ pop ecx
++ ret
++outer outer_join, out_join, ecx
++export out_join
++ push ecx
++ test ebx, 1
++ jz .Ldirect
++ mov eax, esp
++ xor edx, edx
++ add eax, edx
++ jmp .Ljoined
++.Ldirect:
++ lea eax, [esp]
++.Ljoined:
++ push eax
++ call write_arg
++ add esp, 4
++ pop ecx
++ ret
++outer outer_retained, out_retained, ecx
++export out_retained
++ push ecx
++ lea eax, [esp]
++ mov dword ptr [0x18000], eax
++ xor eax, eax
++ call pure_ret
++ mov dword ptr [esp], ecx
++ call write_saved
++ pop ecx
++ ret
++export write_saved
++ mov eax, dword ptr [0x18000]
++ mov dword ptr [eax], 4
++ ret
++outer outer_unknown_store, out_unknown_store, ecx
++export out_unknown_store
++ push ecx
++ mov eax, esp
++ mov dword ptr [0x18000], eax
++ mov dword ptr [esp], ecx
++ mov eax, dword ptr [0x18000]
++ mov dword ptr [eax], 4
++ pop ecx
++ ret
++outer outer_implicit, out_implicit, edx
++export out_implicit
++ push edx
++ lea eax, [esp]
++ mov dword ptr [0x18000], eax
++ mov dword ptr [esp], edx
++ mov edi, dword ptr [0x18000]
++ mov eax, 4
++ mov ecx, 1
++ rep stosd
++ pop edx
++ ret
++outer outer_branch, out_branch, ecx
++export out_branch
++ push ecx
++ test ebx, 1
++ jz .Lskip
++ lea eax, [esp]
++ push eax
++ call write_arg
++ add esp, 4
++.Lskip:
++ pop ecx
++ ret
++outer outer_preserve, preserve, ecx
++export preserve
++ push ecx
++ call pure_ret
++ pop ecx
++ ret
++export pure_ret
++ ret
++outer outer_leaf_frame, leaf_frame, ecx
++export leaf_frame
++ push ebp
++ mov ebp, esp
++ push ecx
++ mov eax, dword ptr [esp]
++ pop ecx
++ leave
++ ret
+diff --git a/harness/recomp_fuzz/test_frame_escape.py b/harness/recomp_fuzz/test_frame_escape.py
+new file mode 100644
+index 0000000..32dd066
+--- /dev/null
++++ b/harness/recomp_fuzz/test_frame_escape.py
+@@ -0,0 +1,70 @@
++#!/usr/bin/env python3
++"""Real-callee regression for saved-slot aliases; no game assets or recorder."""
++import argparse
++from pathlib import Path
++import shlex
++import struct
++import subprocess
++
++p=argparse.ArgumentParser(description=__doc__)
++p.add_argument('--tool',type=Path,required=True)
++p.add_argument('--out',type=Path,required=True)
++p.add_argument('--cxx',default='clang++')
++p.add_argument('--runner',default='')
++p.add_argument('--sanitize',action='store_true')
++a=p.parse_args();a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=True)
++here=Path(__file__).resolve().parent;runtime=here.parent.parent/'runtime'
++obj=a.out/'fixture.o';elf=a.out/'fixture.elf';raw=a.out/'fixture.bin'
++subprocess.run(['as','--32',str(here/'fixtures/frame_escape.S'),'-o',str(obj)],check=True)
++subprocess.run(['ld','-m','elf_i386','-Ttext=0x11000','-e','outer_stack',str(obj),'-o',str(elf)],check=True)
++subprocess.run(['objcopy','-O','binary','-j','.text',str(elf),str(raw)],check=True)
++symbols={}
++for line in subprocess.check_output(['nm','-g','--defined-only',str(elf)],text=True).splitlines():
++    fields=line.split()
++    if len(fields)==3 and fields[1]=='T' and not fields[2].startswith('_'):symbols[fields[2]]=int(fields[0],16)
++code=raw.read_bytes();header=bytearray(0x1000);header[:4]=b'XBEH'
++for off,value in {0x104:0x10000,0x108:0x1000,0x10c:0x10000,0x118:0x10200,0x11c:1,0x120:0x10300,0x128:symbols['outer_stack']^0xa8fc57ab,0x158:0x15000^0x5b6d40b6,0x300:4,0x304:0x11000,0x308:len(code),0x30c:0x1000,0x310:len(code),0x314:0x10380}.items():struct.pack_into('<I',header,off,value)
++header[0x380:0x386]=b'.text\0';(a.out/'fixture.xbe').write_bytes(header+code)
++common=f'[xbe]\npath="{a.out}/fixture.xbe"\npartitions=1\ncall_summaries=true\nflag_liveness=true\nrep_inline=true\ngap_fill=false\npointer_seeds=false\ncode_sections=[".text"]\n[functions]\n'+''.join(f'"0x{va:X}"="{name}"\n' for name,va in symbols.items())
++wraps=[]
++for mode in ('off','on'):
++    gen=a.out/mode;cfg=a.out/(mode+'.toml');cfg.write_text(common.replace('[xbe]',f'[xbe]\nout="{gen}"\ncall_keep_gprs={str(mode=="on").lower()}'))
++    subprocess.run([str(a.tool.resolve()),str(cfg)],capture_output=True,text=True,check=True)
++    rows={int(row[0],16):int(row[2],16) for line in (gen/'x86_recomp_summaries.txt').read_text().splitlines() if (row:=line.split())}
++    for name,bit in [('out_stack',1),('out_eax',1),('out_ecx',2),('out_edx',0),('out_indexed',1),('out_partial',1),('out_simd',1),('out_join',1),('out_retained',1),('out_unknown_store',1),('out_implicit',2),('out_branch',1)]:
++        assert rows[symbols[name]]&(1<<bit),(name,rows[symbols[name]])
++    assert not rows[symbols['preserve']]&(1<<1)
++    assert not rows[symbols['leaf_frame']]&((1<<1)|(1<<5))
++    source=(gen/'x86_recomp.0.cpp').read_text()
++    for va in symbols.values():source=source.replace(f'__imp__sub_{va:08X}',f'{mode}_imp_{va:08X}').replace(f'sub_{va:08X}',f'{mode}_sub_{va:08X}')
++    decl=''.join(f'X86_EXTERN_FUNC({mode}_sub_{va:08X});\n' for va in symbols.values())
++    source=source.replace('#include "x86_recomp_shared.h"',f'#include "{gen}/x86_recomp_shared.h"\n'+decl)
++    wrap=a.out/(mode+'.cpp');wrap.write_text(source);wraps.append(str(wrap))
++outer=sorted(name for name in symbols if name.startswith('outer_'))
++decls=''.join(f'extern "C" void {m}_imp_{symbols[n]:08X}(X86Context&,uint8_t*);\n' for n in outer for m in ('off','on'))
++rows=','.join('{'+f'off_imp_{symbols[n]:08X},on_imp_{symbols[n]:08X},'+('2' if n=='outer_branch' else '1' if n in ('outer_preserve','outer_leaf_frame') else '0')+'}' for n in outer)
++main=a.out/'main.cpp';main.write_text('''#include "cpu/x86_ops.h"
++#include <vector>
++#include <cassert>
++#include <cstdio>
++'''+decls+'''
++int main(){
++ struct Row {X86Func *off,*on;unsigned kind;};Row rows[]={'''+rows+'''};
++ unsigned cases=0;
++ for(auto row:rows)for(unsigned seed=0;seed<64;++seed){
++  std::vector<uint8_t> memory(0x20000),other;
++  for(unsigned i=0;i<memory.size();++i)memory[i]=uint8_t(i*37+seed*53+i/7);other=memory;
++  X86Context x;for(unsigned i=0;i<sizeof x;++i)reinterpret_cast<uint8_t*>(&x)[i]=uint8_t(i*29+seed*17);
++  x.eax=x.ecx=x.edx=99;x.ebx=seed;x.esp=0x1000+seed*16;x.df=0;auto y=x;
++  row.off(x,memory.data());row.on(y,other.data());
++  assert(!std::memcmp(&x,&y,sizeof x)&&memory==other);
++  unsigned expected=row.kind==1||(row.kind==2&&!(seed&1))?99:4;
++  assert(x.eax==expected&&x.esp==0x1004+seed*16);++cases;
++ }
++ std::printf("frame escape: %u real-callee complete-context/memory comparisons and summary checks passed\\n",cases);
++}
++''')
++flags=shlex.split(a.cxx)+['-std=gnu++20','-O2','-fno-strict-aliasing','-I'+str(runtime)]
++if a.sanitize:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer']
++exe=a.out/'test';subprocess.run(flags+[str(main)]+wraps+['-o',str(exe)],check=True)
++subprocess.run(shlex.split(a.runner)+[str(exe)],check=True)
+diff --git a/tools/recomp/summary.cpp b/tools/recomp/summary.cpp
+index 078409c..6278a08 100644
+--- a/tools/recomp/summary.cpp
++++ b/tools/recomp/summary.cpp
+@@ -32,7 +32,8 @@
+ // function), and only in functions where it agrees with every esp offset known from the entry.
+ //
+ // Assumptions besides the recompiler's own: guest stores through pointers that are not known stack addresses do not hit
+-// the saved register slots of a frame; a callee writes the caller's stack only through its own arguments (for a
++// a frame whose address has never been materialized. Once it has, unknown stores and calls invalidate frame facts;
++// callees may retain an escaped pointer. Otherwise a callee writes the caller's stack only through its arguments (for a
+ // summarised callee its stores above its return address are known, for any other the bytes pushed since the previous
+ // call, less pushes of the entry ebx, esi, edi and ebp, count as its arguments).
+ //
+@@ -107,6 +108,7 @@ struct Rec {
+     bool mem_index = false;     // the store's address has an index register
+     int32_t imm = 0;
+     bool esp_other = false;     // writes esp in a way not modelled
++    bool frame_value = false;   // materializes esp as a value, including indexed/partial forms
+     bool push_reg = false;      // Push of r0 (else of something else)
+     int hidden = -1;            // an implicit store through this register (stos, movs): how far is not known
+     // control flow
+@@ -152,6 +154,8 @@ struct State {
+     std::vector<std::pair<int32_t, Val>> slots;  // dword slots by offset; a missing slot is Other
+     uint32_t defined = 0;                        // registers written on every path here
+     int32_t args = 0;                            // bytes pushed since the last call (unknown callees' arguments)
++    bool frame_address = false;                  // sticky: a frame address was materialized, even if its value was lost
++    bool frame_escaped = false;                  // aliases may survive calls; do not recreate saved-slot proofs
+ };
+ 
+ Val Slot(const State& s, int32_t off) {
+@@ -163,7 +167,7 @@ void SetSlot(State& s, int32_t off, Val v) {
+     // a store of 4 bytes at off replaces that slot and ends any slot it overlaps
+     s.slots.erase(std::remove_if(s.slots.begin(), s.slots.end(), [&](auto& p) { return p.first > off - 4 && p.first < off + 4; }),
+                   s.slots.end());
+-    if (v.kind != Val::Other && v.kind != Val::Bot) s.slots.push_back({off, v});
++    if (!s.frame_escaped && v.kind != Val::Other && v.kind != Val::Bot) s.slots.push_back({off, v});
+ }
+ void Clobber(State& s, int32_t lo, int32_t hi) {  // bytes [lo, hi)
+     s.slots.erase(std::remove_if(s.slots.begin(), s.slots.end(), [&](auto& p) { return p.first + 4 > lo && p.first < hi; }),
+@@ -182,6 +186,14 @@ bool Merge(State& a, const State& b) {
+         return true;
+     }
+     bool ch = false;
++    if (b.frame_address && !a.frame_address) {
++        a.frame_address = true;
++        ch = true;
++    }
++    if (b.frame_escaped && !a.frame_escaped) {
++        a.frame_escaped = true;
++        ch = true;
++    }
+     Esp e = a.esp;
+     if (b.esp.kind == Esp::Bot) {
+     } else if (e.kind == Esp::Bot) e = b.esp;
+@@ -415,6 +427,15 @@ void Facts(const Analysis& an, Rec& r, const ZydisDecodedInstruction& in, const
+         r.disp = int32_t(ops[0].mem.disp.value);
+         r.msize = 4;
+     }
++    if ((r.def & ~(1u << kEsp)) || r.mem_write || r.op == Op::Push) {
++        for (int i = 0; i < in.operand_count_visible; ++i) {
++            const auto& o = ops[i];
++            if (o.type == ZYDIS_OPERAND_TYPE_REGISTER && GprIndex(o.reg.value) == kEsp &&
++                (o.actions & ZYDIS_OPERAND_ACTION_MASK_READ)) r.frame_value = true;
++            if (m == ZYDIS_MNEMONIC_LEA && o.type == ZYDIS_OPERAND_TYPE_MEMORY &&
++                (GprIndex(o.mem.base) == kEsp || GprIndex(o.mem.index) == kEsp)) r.frame_value = true;
++        }
++    }
+     (void)an;
+ }
+ 
+@@ -561,6 +582,7 @@ bool Engine::CallDelta(const Rec& r, int32_t& d, bool& bot) const {
+ // one instruction from state s (its in) to its out, in place; sum and aw collect writes and argument stores
+ bool Engine::Step(const FuncInfo& fi, const Pass& p, int i, State& s, Summary* sum, int32_t* aw) {
+     const Rec& r = fi.recs[i];
++    s.frame_address |= r.frame_value;
+     Esp& e = s.esp;
+     auto known = [&]() { return e.kind == Esp::Known; };
+     auto unknown_esp = [&]() { e = {Esp::Unknown, false, 0}; };
+@@ -584,8 +606,24 @@ bool Engine::Step(const FuncInfo& fi, const Pass& p, int i, State& s, Summary* s
+     auto store = [&](int base, int32_t disp, int32_t size, bool index, Val v) {
+         int32_t off;
+         bool stackish = base == kEsp || (base >= 0 && s.reg[base].kind == Val::Stack);
+-        if (!stackish) return;
++        if (!stackish) {
++            if (s.frame_address) {
++                s.frame_escaped = true;
++                s.slots.clear();
++                if (aw) *aw = INT_MAX;
++            }
++            return;
++        }
+         if (index || !addr_of(base, disp, off)) {
++            s.frame_escaped |= s.frame_address;
++            s.slots.clear();
++            if (aw) *aw = INT_MAX;
++            return;
++        }
++        if (v.kind == Val::Stack && off >= 0) {
++            // Publishing a frame address into the incoming argument area can
++            // expose it outside this activation as well.
++            s.frame_escaped = true;
+             s.slots.clear();
+             if (aw) *aw = INT_MAX;
+             return;
+@@ -604,11 +642,13 @@ bool Engine::Step(const FuncInfo& fi, const Pass& p, int i, State& s, Summary* s
+ 
+     // explicit stores other than the value ops (pop to memory stores after esp moved: every slot)
+     if (r.mem_write && r.op == Op::Pop) {
++        s.frame_escaped |= s.frame_address;
+         s.slots.clear();
+         if (aw) *aw = INT_MAX;
+     } else if (r.mem_write && r.op != Op::Store) store(r.base, r.disp, int32_t(r.msize), r.mem_index, Val::Oth());
+     // implicit stores (stos, movs) through a stack address
+-    if (r.hidden >= 0 && s.reg[r.hidden].kind == Val::Stack) {
++    if (r.hidden >= 0 && (s.reg[r.hidden].kind == Val::Stack || s.frame_address)) {
++        s.frame_escaped = true;
+         s.slots.clear();
+         if (aw) *aw = INT_MAX;
+     }
+@@ -703,6 +743,11 @@ bool Engine::Step(const FuncInfo& fi, const Pass& p, int i, State& s, Summary* s
+     if (r.op == Op::Pop && r.r0 >= 0) s.defined |= 1u << r.r0;
+     if (r.esp_other) unknown_esp();
+ 
++    // Retain the fact even when arithmetic, a join or a spill/reload loses the
++    // exact offset. A callee can also retain the pointer for a later call.
++    for (const auto& value : s.reg) s.frame_address |= value.kind == Val::Stack;
++    for (const auto& slot : s.slots) s.frame_address |= slot.second.kind == Val::Stack;
++
+     // calls
+     if (r.call != Rec::None) {
+         int32_t at = e.off;  // esp before the call pushes
+@@ -721,6 +766,11 @@ bool Engine::Step(const FuncInfo& fi, const Pass& p, int i, State& s, Summary* s
+             PushArg(s);
+             return true;
+         }
++        if (s.frame_address) {
++            s.frame_escaped = true;
++            s.slots.clear();
++            if (aw) *aw = INT_MAX;
++        }
+         // the slots the callee may store to: its frame below the call, its return address and its arguments
+         if (was_known) {
+             s.slots.erase(std::remove_if(s.slots.begin(), s.slots.end(), [&](auto& q) { return q.first < at; }), s.slots.end());
+-- 
+2.53.0
+

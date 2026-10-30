@@ -1,0 +1,195 @@
+From 175379c92d371ae292c8ebac01af7bd018b3661e Mon Sep 17 00:00:00 2001
+From: falk <30613+falk@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 17:15:14 +0100
+Subject: [PATCH] recomp: allow explicit conservative call-summary exceptions
+
+---
+ .../recomp_fuzz/test_summary_exceptions.py    | 64 +++++++++++++++++++
+ tools/recomp/SUMMARY_EXCEPTIONS.md            | 29 +++++++++
+ tools/recomp/analysis.h                       |  1 +
+ tools/recomp/main.cpp                         | 23 +++++++
+ tools/recomp/summary.cpp                      |  1 +
+ 5 files changed, 118 insertions(+)
+ create mode 100644 harness/recomp_fuzz/test_summary_exceptions.py
+ create mode 100644 tools/recomp/SUMMARY_EXCEPTIONS.md
+
+diff --git a/harness/recomp_fuzz/test_summary_exceptions.py b/harness/recomp_fuzz/test_summary_exceptions.py
+new file mode 100644
+index 0000000..1a0ad55
+--- /dev/null
++++ b/harness/recomp_fuzz/test_summary_exceptions.py
+@@ -0,0 +1,64 @@
++#!/usr/bin/env python3
++"""Check explicit exceptions against host-replaceable behavior on the icall fixture.
++
++Pass the fixture.xbe produced by test_icall_target.py.
++"""
++import argparse
++from pathlib import Path
++import subprocess
++import tempfile
++
++p = argparse.ArgumentParser(description=__doc__)
++p.add_argument('--tool', type=Path, required=True)
++p.add_argument('--fixture', type=Path, required=True)
++a = p.parse_args()
++tool, fixture = a.tool.resolve(), a.fixture.resolve()
++common = f'''[xbe]
++path = "{fixture}"
++partitions = 1
++call_summaries = true
++flag_liveness = true
++icall_cache = true
++gap_fill = false
++pointer_seeds = false
++code_sections = [".text"]
++[functions]
++"0x11100" = "expected"
++"0x11180" = "alternate"
++"0x11200" = "kernel_caller"
++[[icall_target]]
++at = 0x1101E
++target = 0x11100
++'''
++with tempfile.TemporaryDirectory(prefix='summary-exceptions-') as directory:
++    root = Path(directory)
++
++    def run(name, value=None, host=False, valid=True):
++        config = common
++        if value is not None:
++            config = config.replace('[xbe]', f'[xbe]\nsummary_exceptions = {value}', 1)
++        if host:
++            config += '\n[symbols]\nHostReplaceable = 0x11100\n'
++        cfg, out = root / f'{name}.toml', root / name
++        cfg.write_text(config)
++        result = subprocess.run([str(tool), str(cfg), str(fixture), str(out)], capture_output=True, text=True)
++        assert (result.returncode == 0) == valid, result.stderr
++        if not valid:
++            assert 'summary_exceptions' in result.stderr, result.stderr
++            return None
++        return {f.name: f.read_bytes() for f in out.iterdir() if f.is_file()}
++
++    baseline = run('baseline')
++    assert baseline == run('empty', '[]')
++    forced = run('forced', '[0x11100]')
++    host = run('host', host=True)
++    assert forced['x86_recomp_summaries.txt'] == host['x86_recomp_summaries.txt']
++    assert b'00011100 ' not in forced['x86_recomp_summaries.txt']
++    assert b'00011100 ' in baseline['x86_recomp_summaries.txt']
++    for name, data in host.items():
++        if name.startswith('x86_recomp') and name.endswith('.cpp'):
++            assert forced[name] == data, name
++    assert forced['x86_recomp.0.cpp'] != baseline['x86_recomp.0.cpp']
++    for i, value in enumerate(('true', '3', '"bad"', '[-1]', '[0x100000000]', '[true]', '["0x11100"]', '[0x11101]')):
++        run(f'invalid{i}', value, valid=False)
++print('Summary exceptions: default/empty identical, host-fixed synchronization equivalent, invalid options rejected')
+diff --git a/tools/recomp/SUMMARY_EXCEPTIONS.md b/tools/recomp/SUMMARY_EXCEPTIONS.md
+new file mode 100644
+index 0000000..55d8692
+--- /dev/null
++++ b/tools/recomp/SUMMARY_EXCEPTIONS.md
+@@ -0,0 +1,29 @@
++# Explicit call-summary exceptions
++
++```toml
++[xbe]
++call_summaries = true
++summary_exceptions = [0x00123456]
++```
++
++Each listed function is fixed with reason `explicit summary exception`, using
++the existing conservative behavior for host-replaceable functions: callers
++receive no reduced register summary for that target. Flag liveness also uses
++the conservative summary. This option does not replace any existing SEH,
++catch-continuation, hook, trace or native exclusion.
++
++Addresses must be discovered function entries. Invalid types, values outside
++uint32 and addresses inside a function rather than at its entry are rejected.
++Lists from included configuration files are combined. An empty or absent list
++preserves existing output. The option adds no ABI assumptions and no runtime
++checking; it provides an explicit exclusion mechanism for later ABI work.
++
++The address identifies the **callee** whose entry/return contract is unknown.
++It does not disable optimization of every call made inside that function.
++The fixed reason is included in aggregate summary statistics; fixed entries
++are omitted from `x86_recomp_summaries.txt` as for existing exclusions.
++
++`harness/recomp_fuzz/test_summary_exceptions.py` uses the fixture generated by
++`test_icall_target.py` to compare generated C++ against the established
++host-replaceable behavior, check unchanged default/empty output and reject
++malformed options and non-entry addresses.
+diff --git a/tools/recomp/analysis.h b/tools/recomp/analysis.h
+index 4759933..e99cbe3 100644
+--- a/tools/recomp/analysis.h
++++ b/tools/recomp/analysis.h
+@@ -48,6 +48,7 @@ struct Config {
+     std::map<uint32_t, uint32_t> icall_targets;  // guarded direct-call target, keyed by guest CALL instruction
+     std::vector<uint32_t> hot_functions;  // emitted together, in this order, in x86_recomp.hot.cpp
+     bool call_summaries = false;   // interprocedural register summaries sync only what a direct call needs (summary.cpp)
++    std::set<uint32_t> summary_exceptions;  // explicitly force full synchronization for these function entries
+     bool call_keep_gprs = false;   // keep proven-preserved GPR locals across direct calls (requires call_summaries)
+     std::set<uint32_t> call_keep_gpr_functions;  // alternatively enable that policy only in these callers
+     bool flag_liveness = false;    // flags loaded at entry and saved for a tail call only where read (summary.cpp)
+diff --git a/tools/recomp/main.cpp b/tools/recomp/main.cpp
+index 38229fb..f4f1a25 100644
+--- a/tools/recomp/main.cpp
++++ b/tools/recomp/main.cpp
+@@ -65,6 +65,8 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
+ //     folder) holds one hex address per line, '#' starts a comment
+ //   [xbe] call_summaries = true  a direct call writes back to ctx only the registers its callee may read and reloads
+ //     only those it may change (interprocedural summaries, summary.cpp)
++//   [xbe] summary_exceptions = [function, ...]  force full incoming call synchronization for these entries;
++//     entries must be discovered functions. Included lists are combined. Existing native/SEH exclusions remain.
+ //   [xbe] call_keep_gprs = true or [caller, ...]  keep GPR locals that a direct callee is proven to preserve;
+ //     SIMD registers keep the normal reload policy. Requires call_summaries. Default false. Use a caller list
+ //     to avoid functions where longer live ranges increase host stack spills. No new ABI assumptions.
+@@ -143,6 +145,21 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
+         }
+     }
+     if (auto v = t["xbe"]["call_summaries"].value<bool>()) cfg.call_summaries = *v;
++    if (auto exceptions = t["xbe"]["summary_exceptions"]) {
++        auto array = exceptions.as_array();
++        if (!array) {
++            std::fprintf(stderr, "%s: [xbe] summary_exceptions: expected a function address array\n", path.string().c_str());
++            return false;
++        }
++        for (auto& item : *array) {
++            auto value = item.value<int64_t>();
++            if (!value || *value < 0 || uint64_t(*value) > UINT32_MAX) {
++                std::fprintf(stderr, "%s: [xbe] summary_exceptions: expected 32-bit function addresses\n", path.string().c_str());
++                return false;
++            }
++            cfg.summary_exceptions.insert(uint32_t(*value));
++        }
++    }
+     if (auto keep = t["xbe"]["call_keep_gprs"]) {
+         if (auto v = keep.value<bool>()) cfg.call_keep_gprs = *v;
+         else if (auto a = keep.as_array()) {
+@@ -365,6 +382,12 @@ int main(int argc, char** argv) {
+ 
+     Analysis an(img, cfg);
+     an.Run();
++    for (uint32_t address : cfg.summary_exceptions) {
++        if (!an.functions.count(address)) {
++            std::fprintf(stderr, "[xbe] summary_exceptions: %08X is not a discovered function entry\n", address);
++            return 1;
++        }
++    }
+     if (!CheckOverrides(an)) return 1;
+     fs::create_directories(out_dir);
+     CodeGen gen(an, out_dir);
+diff --git a/tools/recomp/summary.cpp b/tools/recomp/summary.cpp
+index 8095ab3..88f7df7 100644
+--- a/tools/recomp/summary.cpp
++++ b/tools/recomp/summary.cpp
+@@ -460,6 +460,7 @@ bool Engine::Build(uint32_t entry, FuncInfo& fi, const std::set<uint32_t>& nativ
+         fi.why = why;
+         return true;
+     };
++    if (an_.cfg.summary_exceptions.count(entry)) return fix("explicit summary exception");
+     if (native.count(entry)) return fix("host function may replace it");
+     if (an_.cfg.trace.count(entry)) return fix("traced");
+     if (an_.continuations.count(entry)) return fix("catch continuation");
+-- 
+2.53.0
+

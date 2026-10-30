@@ -1,0 +1,6 @@
+# Optional fragment for SDK patch 3; include in the top-level SC3 config.
+# Tested in a 150-second emulator mission run. Switch timing remains pending.
+# Array-constructor callback: common target returns ECX in EAX.
+[[icall_target]]
+at = 0x00011686
+target = 0x00188D91

@@ -1,0 +1,356 @@
+From 36be0cf90c9fd157f993c387f7a8d01f2bdc64bd Mon Sep 17 00:00:00 2001
+From: falk <30613+falk@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 17:24:24 +0100
+Subject: [PATCH] recomp: inline exact leaf bodies at direct and guarded calls
+
+---
+ harness/recomp_fuzz/test_inline_leaf.py | 134 ++++++++++++++++++++++++
+ tools/recomp/INLINE_LEAF.md             |  48 +++++++++
+ tools/recomp/analysis.h                 |   1 +
+ tools/recomp/codegen.cpp                |  41 +++++++-
+ tools/recomp/codegen.h                  |   2 +
+ tools/recomp/codegen_emit.cpp           |   1 +
+ tools/recomp/main.cpp                   |  13 +++
+ 7 files changed, 237 insertions(+), 3 deletions(-)
+ create mode 100644 harness/recomp_fuzz/test_inline_leaf.py
+ create mode 100644 tools/recomp/INLINE_LEAF.md
+
+diff --git a/harness/recomp_fuzz/test_inline_leaf.py b/harness/recomp_fuzz/test_inline_leaf.py
+new file mode 100644
+index 0000000..bae997c
+--- /dev/null
++++ b/harness/recomp_fuzz/test_inline_leaf.py
+@@ -0,0 +1,134 @@
++#!/usr/bin/env python3
++"""Generate original MOV/RET leaves and compare full state across direct/guarded calls."""
++import argparse
++from pathlib import Path
++import re
++import shlex
++import struct
++import subprocess
++
++p = argparse.ArgumentParser(description=__doc__)
++p.add_argument('--tool', type=Path, required=True)
++p.add_argument('--out', type=Path, required=True)
++p.add_argument('--cxx', default='/usr/bin/c++')
++p.add_argument('--runner', default='')
++p.add_argument('--sanitize', action='store_true')
++a = p.parse_args()
++out = a.out.resolve(); out.mkdir(parents=True, exist_ok=True)
++# Every GPR source, every non-ESP destination, and representative immediates.
++leaves = [(bytes([0x89, 0xC0 | src << 3 | dst]), True)
++          for dst in range(8) if dst != 4 for src in range(8)]
++leaves += [(bytes([0xB8 + dst]) + struct.pack('<I', imm), True)
++           for dst in range(8) if dst != 4 for imm in (0, 1, 0x80000000, 0xFFFFFFFF)]
++leaves += [(b'', True), (b'\x66\x89\xC8', False),
++           (b'\x8B\x04\x24', False), (b'\x83\xC0\x01', False)]
++code = bytearray(0x23000)
++addresses, hints, cases = [], [], []
++for i, (mov, eligible) in enumerate(leaves):
++    target, direct, guarded = 0x11000 + 32*i, 0x20000 + 32*i, 0x28000 + 32*i
++    cleanup = (0, 4, 16)[i % 3]
++    leaf = mov + (b'\xC3' if not cleanup else b'\xC2' + struct.pack('<H', cleanup))
++    code[target-0x11000:target-0x11000+len(leaf)] = leaf
++    call = b'\xE8' + struct.pack('<i', target-direct-5) + b'\xC3'
++    code[direct-0x11000:direct-0x11000+len(call)] = call
++    call = b'\xFF\x15' + struct.pack('<I', 0x38000) + b'\xC3'
++    code[guarded-0x11000:guarded-0x11000+len(call)] = call
++    addresses += [target, direct, guarded]
++    hints.append(f'[[icall_target]]\nat={guarded}\ntarget={target}\n')
++    cases.append((target, direct, guarded, eligible and i not in (0, 1)))
++header = bytearray(0x1000); header[:4] = b'XBEH'
++for off, val in {0x104:0x10000, 0x108:0x1000, 0x10C:0x40000,
++                 0x118:0x10200, 0x11C:1, 0x120:0x10300,
++                 0x128:0x20000 ^ 0xA8FC57AB, 0x158:0x39000 ^ 0x5B6D40B6,
++                 0x300:4, 0x304:0x11000, 0x308:len(code), 0x30C:0x1000,
++                 0x310:len(code), 0x314:0x10380}.items():
++    struct.pack_into('<I', header, off, val)
++header[0x380:0x386] = b'.text\0'
++fixture = out/'fixture.xbe'; fixture.write_bytes(header+code)
++common = f'''[xbe]
++path="{fixture}"
++partitions=1
++call_summaries=true
++flag_liveness=true
++icall_cache=true
++gap_fill=false
++pointer_seeds=false
++code_sections=[".text"]
++summary_exceptions=[{cases[1][0]}]
++[symbols]
++HostReplaceable={cases[0][0]}
++[functions]
++''' + ''.join(f'"0x{address:X}"="f{address:X}"\n' for address in addresses) + '\n'.join(hints)
++wrappers = []
++for mode in ('off', 'on'):
++    gen = out/mode; cfg = out/f'{mode}.toml'
++    cfg.write_text(common.replace('[xbe]', f'[xbe]\ninline_leaf={str(mode == "on").lower()}', 1))
++    subprocess.run([str(a.tool.resolve()), str(cfg), str(fixture), str(gen)], check=True, capture_output=True)
++    body = (gen/'x86_recomp.0.cpp').read_text()
++    if mode == 'on':
++        stats = (gen/'x86_recomp_stats.txt').read_text()
++        assert f'inlined exact leaf calls {2*sum(c[3] for c in cases)}\n' in stats, stats
++    prelude = '#include "cpu/x86_ops.h"\n#undef X86_WEAK_ALIAS\n#define X86_WEAK_ALIAS(name, impl)\n'
++    for address in addresses:
++        prelude += f'#define sub_{address:08X} {mode}_sub_{address:08X}\n#define __imp__sub_{address:08X} {mode}_imp_{address:08X}\n'
++    prelude += f'#include "{gen}/x86_recomp.0.cpp"\n'
++    for address in addresses:
++        prelude += f'extern "C" void {mode}_sub_{address:08X}(X86Context& ctx,uint8_t* base) {{ {mode}_imp_{address:08X}(ctx,base);'
++        if address in (cases[0][0], cases[1][0]):
++            prelude += ' ctx.ebx ^= 0x12345; ctx.xmm[0].u[0] ^= 0xABCDEF;'
++        prelude += ' }\n'
++    wrapper = out/f'{mode}.cpp'; wrapper.write_text(prelude); wrappers.append(str(wrapper))
++for name, value, summaries in [('type', '"true"', True), ('dependency', 'true', False)]:
++    cfg = out/f'bad-{name}.toml'
++    cfg.write_text(common.replace('[xbe]', f'[xbe]\ninline_leaf={value}', 1).replace('call_summaries=true', f'call_summaries={str(summaries).lower()}'))
++    result = subprocess.run([str(a.tool.resolve()), str(cfg)], capture_output=True, text=True)
++    assert result.returncode and 'inline_leaf' in result.stderr
++declarations = ''.join(f'extern "C" void {mode}_sub_{address:08X}(X86Context&,uint8_t*);\n' for mode in ('off','on') for address in addresses)
++entries = ',\n'.join('{'+','.join([str(target), f'off_sub_{target:08X}',f'on_sub_{target:08X}',f'off_sub_{direct:08X}',f'on_sub_{direct:08X}',f'off_sub_{guarded:08X}',f'on_sub_{guarded:08X}'])+'}' for target,direct,guarded,_ in cases)
++test = out/'test.cpp'
++test.write_text('''#include "cpu/x86_ops.h"
++#include <array>
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <random>
++''' + declarations + '''
++struct Entry { uint32_t target; X86Func *off_leaf,*on_leaf,*off_direct,*on_direct,*off_guard,*on_guard; };
++static Entry entries[] = {''' + entries + '''};
++static bool enabled;
++X86Func* const* x86_icall_table=nullptr;
++uint32_t x86_icall_lo=0,x86_icall_count=0;
++void x86_icall(X86Context& c,uint8_t* b,uint32_t t) {
++    c.last_icall=t;
++    for (auto& e:entries) if(e.target==t) { (enabled?e.on_leaf:e.off_leaf)(c,b); return; }
++    assert(t==0xFD000004); c.ebx^=0xDEADBEEF; c.esp+=8; b[0x38100]^=0x5A;
++}
++void x86_icall_miss(X86Context& c,uint8_t* b,uint32_t t,uint64_t*) { x86_icall(c,b,t); }
++void x86_kernel(X86Context&,uint8_t*,uint32_t) { assert(false); }
++int main() {
++    std::mt19937 random(0xA57); unsigned comparisons=0;
++    std::array<uint8_t,0x40000> ma{},mb{};
++    for (auto& e:entries) for(unsigned trial=0;trial<32;++trial) for(unsigned mode=0;mode<5;++mode) {
++        X86Context ca{},cb{};
++        auto* words=reinterpret_cast<uint32_t*>(&ca);
++        for(size_t i=0;i<sizeof(ca)/4;++i) words[i]=random();
++        ca.esp=trial%2?4:0x20000; ca.top &= 7;
++        cb=ca; ma.fill(uint8_t(trial)); mb=ma;
++        uint32_t target=mode<2?e.target:mode==2?entries[2].target:mode==3?0xFD000004:entries[0].target;
++        std::memcpy(ma.data()+0x38000,&target,4); std::memcpy(mb.data()+0x38000,&target,4);
++        enabled=false; (mode?e.off_guard:e.off_direct)(ca,ma.data());
++        enabled=true; (mode?e.on_guard:e.on_direct)(cb,mb.data());
++        if(std::memcmp(&ca,&cb,sizeof ca)||ma!=mb) {
++            std::fprintf(stderr,"leaf mismatch target=%x trial=%u mode=%u\\n",e.target,trial,mode); return 1;
++        }
++        ++comparisons;
++    }
++    std::printf("Exact leaf: %u complete-context/memory comparisons passed\\n",comparisons);
++}
++''')
++command = shlex.split(a.cxx)+['-std=gnu++20','-O2','-fno-strict-aliasing','-ffp-contract=off', '-I'+str(Path(__file__).resolve().parents[2]/'runtime')]
++if a.sanitize:
++    command += ['-fsanitize=address,undefined','-fno-omit-frame-pointer']
++exe = out/'test'
++subprocess.run(command+[str(test)]+wrappers+['-o',str(exe)], check=True)
++subprocess.run(shlex.split(a.runner)+[str(exe)], check=True)
+diff --git a/tools/recomp/INLINE_LEAF.md b/tools/recomp/INLINE_LEAF.md
+new file mode 100644
+index 0000000..e8e7833
+--- /dev/null
++++ b/tools/recomp/INLINE_LEAF.md
+@@ -0,0 +1,48 @@
++# Exact leaf call elimination
++
++```toml
++[xbe]
++call_summaries = true
++inline_leaf = true
++```
++
++Default off. At direct calls, and the matching branch of `icall_target` hints,
++the emitter substitutes a decoded leaf body when it consists of only a near
++`ret`, or a single 32-bit GPR `mov` followed immediately by a near `ret`.
++The source can be a 32-bit GPR (including ESP) or a 32-bit immediate; the
++destination can be any GPR except ESP. Memory operands, partial registers,
++arithmetic, other instructions and tail calls are not substituted.
++
++The guest CALL still stores its actual return address at the decremented guest
++ESP. MOV executes after that store, so reading ESP sees the callee-entry value.
++The emitted return advances ESP by exactly `4 + ret immediate`. The guest stack
++write remains observable after the call. Guarded calls still set `last_icall`,
++retain diagnostic target counting if enabled, and use normal dispatch when
++the target differs. No calling convention or profile-derived preservation
++assumption is used. The original callee remains emitted and callable.
++
++A target must have a non-fixed summary. Existing host/native, hook, SEH,
++continuation, trace and explicit `summary_exceptions` exclusions therefore
++retain their real calls. Projects using host replacements must maintain the
++same complete `native_sources` / symbols configuration required by summaries.
++
++`harness/recomp_fuzz/test_inline_leaf.py` generates an original XBE covering
++every permitted register source/destination, representative constants, three
++cleanup sizes, a bare return, and rejected instruction forms. It compares full
++context and memory for direct calls and guarded matching/mismatching/fallback
++targets, including deliberately modified host/excluded callees. It also checks
++malformed options and the summary dependency. Host ASan/UBSan, Cortex-A57 GCC
++and Cortex-A57 Clang under QEMU each pass 14,080 comparisons.
++
++Static Cortex-A57/O2 probes of all changed callers (not frame-time measurements):
++
++| Game | Changed callers | Instructions before / after | Explicit SP/FP memory instructions before / after |
++| --- | ---: | ---: | ---: |
++| SC3 | 573 | 160,471 / 151,698 | 7,928 / 5,900 |
++| BLACK | 115 | 12,436 / 11,206 | 890 / 559 |
++
++SC3 includes the previously profiled `0x11686 -> 0x188D91` guard; the baseline
++has the same guard with leaf substitution disabled. The emitter substitutes
++865 SC3 and 123 BLACK call sites. Two SC3 callers grow slightly in instruction
++count, and seven gain SP/FP memory instructions; aggregate improvements do not
++prove every caller faster. No hardware speedup is established.
+diff --git a/tools/recomp/analysis.h b/tools/recomp/analysis.h
+index e99cbe3..5d17d3b 100644
+--- a/tools/recomp/analysis.h
++++ b/tools/recomp/analysis.h
+@@ -48,6 +48,7 @@ struct Config {
+     std::map<uint32_t, uint32_t> icall_targets;  // guarded direct-call target, keyed by guest CALL instruction
+     std::vector<uint32_t> hot_functions;  // emitted together, in this order, in x86_recomp.hot.cpp
+     bool call_summaries = false;   // interprocedural register summaries sync only what a direct call needs (summary.cpp)
++    bool inline_leaf = false;     // inline exact ret / GPR mov+ret leaves at direct and guarded calls
+     std::set<uint32_t> summary_exceptions;  // explicitly force full synchronization for these function entries
+     bool call_keep_gprs = false;   // keep proven-preserved GPR locals across direct calls (requires call_summaries)
+     std::set<uint32_t> call_keep_gpr_functions;  // alternatively enable that policy only in these callers
+diff --git a/tools/recomp/codegen.cpp b/tools/recomp/codegen.cpp
+index 7544862..d65d75b 100644
+--- a/tools/recomp/codegen.cpp
++++ b/tools/recomp/codegen.cpp
+@@ -184,6 +184,37 @@ bool CodeGen::CallTouchesX87(uint32_t t) const {
+     return !s || ((s->reads | s->writes) & Summary::kX87);
+ }
+ 
++std::string CodeGen::InlineLeaf(uint32_t target) {
++    // Reuse the summary exclusion boundary: host replacements, hooks, traces,
++    // SEH, continuations and explicit exceptions must keep their actual call.
++    if (!an_.cfg.inline_leaf || !CallSummary(target)) return "";
++    auto body = an_.Body(target);
++    if (body.empty() || body.size() > 2 || body.front() != target) return "";
++    ZydisDecodedInstruction ret;
++    ZydisDecodedOperand rops[ZYDIS_MAX_OPERAND_COUNT];
++    if (!an_.Decode(body.back(), ret, rops) || ret.mnemonic != ZYDIS_MNEMONIC_RET) return "";
++    uint32_t cleanup = 4;
++    if (ret.operand_count_visible) {
++        if (ret.operand_count_visible != 1 || rops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return "";
++        cleanup += uint32_t(rops[0].imm.value.u);
++    }
++    std::string code;
++    if (body.size() == 2) {
++        ZydisDecodedInstruction mov;
++        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
++        if (!an_.Decode(target, mov, ops) || mov.mnemonic != ZYDIS_MNEMONIC_MOV ||
++            mov.operand_count_visible != 2 || target + mov.length != body.back() ||
++            ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER || ops[0].size != 32 ||
++            !Reg32Name(ops[0].reg.value) || ops[0].reg.value == ZYDIS_REGISTER_ESP) return "";
++        if (ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
++            if (ops[1].size != 32 || !Reg32Name(ops[1].reg.value)) return "";
++        } else if (ops[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE || ops[1].size != 32) return "";
++        code = Write(ops[0], "", Read(ops[1], "")) + " ";
++    }
++    ++inline_leaf_calls_;
++    return code + Fmt("ctx.esp += %uu;", cleanup);
++}
++
+ // flags go to ctx only for a tail call (a call keeps them in the caller's locals); with flag liveness only those the
+ // target may read before writing
+ std::string CodeGen::SaveFlags(uint32_t t) const {
+@@ -293,7 +324,9 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
+                     // a callee that never touches the x87 state needs no static stack in ctx
+                     x87_sync = CallTouchesX87(t);
+                     if (!x87_sync && x87_static_) sync_x87_skipped_++;
+-                    Line(Fmt("\t%sX86_PUSH32(0x%Xu); %s(ctx, base);", x87_sync ? xout.c_str() : "", next, FuncName(t).c_str()));
++                    std::string leaf = InlineLeaf(t);
++                    if (!leaf.empty()) Line(Fmt("\tX86_PUSH32(0x%Xu); %s", next, leaf.c_str()));
++                    else Line(Fmt("\t%sX86_PUSH32(0x%Xu); %s(ctx, base);", x87_sync ? xout.c_str() : "", next, FuncName(t).c_str()));
+                 } else {
+                     Line(Fmt("\t%sX86_PUSH32(0x%Xu); x86_icall_fast(ctx, base, 0x%Xu);", xout.c_str(), next, t));
+                 }
+@@ -308,9 +341,11 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
+                 std::string ea = ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY ? AddrExpr(ops[0]) : "";
+                 if (auto hint = an_.cfg.icall_targets.find(va); hint != an_.cfg.icall_targets.end()) {
+                     std::string record = an_.cfg.icall_profile ? Fmt("x86_icall_profile_record(0x%Xu, t); ", va) : "";
+-                    Line(Fmt("\t{ uint32_t t = %s; %sX86_PUSH32(0x%Xu); if (t == 0x%Xu) [[likely]] { %sctx.last_icall = t; %s(ctx, base); } else { %s; } }",
++                    std::string leaf = InlineLeaf(hint->second);
++                    std::string invoke = leaf.empty() ? FuncName(hint->second) + "(ctx, base);" : leaf;
++                    Line(Fmt("\t{ uint32_t t = %s; %sX86_PUSH32(0x%Xu); if (t == 0x%Xu) [[likely]] { %sctx.last_icall = t; %s } else { %s; } }",
+                              Read(ops[0], ea).c_str(), xout.c_str(), next, hint->second, record.c_str(),
+-                             FuncName(hint->second).c_str(), IcallSite("t", va).c_str()));
++                             invoke.c_str(), IcallSite("t", va).c_str()));
+                     ++guarded_calls_;
+                 } else {
+                     Line(Fmt("\t{ uint32_t t = %s; %sX86_PUSH32(0x%Xu); %s; }", Read(ops[0], ea).c_str(), xout.c_str(), next,
+diff --git a/tools/recomp/codegen.h b/tools/recomp/codegen.h
+index ac19b81..05d5f79 100644
+--- a/tools/recomp/codegen.h
++++ b/tools/recomp/codegen.h
+@@ -97,6 +97,8 @@ private:
+     Summaries sums_;
+     bool sums_on_ = false;
+     const Summary* CallSummary(uint32_t t) const;  // the summary a direct call to t may use, nullptr: sync everything
++    std::string InlineLeaf(uint32_t target);      // exact tiny leaf body, or empty when not eligible
++    size_t inline_leaf_calls_ = 0;
+     bool CallTouchesX87(uint32_t t) const;         // a call to t needs the static x87 stack in ctx
+     std::string SaveFlags(uint32_t t) const;       // X86_SAVE_FLAGS() before a tail call to t (0: not a function)
+     size_t sync_calls_ = 0, sync_full_ = 0, sync_x87_skipped_ = 0;
+diff --git a/tools/recomp/codegen_emit.cpp b/tools/recomp/codegen_emit.cpp
+index 322de9d..75b122c 100644
+--- a/tools/recomp/codegen_emit.cpp
++++ b/tools/recomp/codegen_emit.cpp
+@@ -708,6 +708,7 @@ bool CodeGen::Run() {
+ 
+     std::string stats = F("functions %zu\ninstructions %zu\n", funcs.size(), insn_count_);
+     if (!an_.cfg.icall_targets.empty()) stats += F("guarded indirect call sites %zu\n", guarded_calls_);
++    if (an_.cfg.inline_leaf) stats += F("inlined exact leaf calls %zu\n", inline_leaf_calls_);
+     if (an_.cfg.x87_static_stack) {
+         stats += F("x87 functions %zu, static stack %zu\n", x87_funcs_, x87_static_funcs_);
+         for (auto& [why, n] : x87_fallback_) stats += F("x87 dynamic (%s) %zu\n", why.c_str(), n);
+diff --git a/tools/recomp/main.cpp b/tools/recomp/main.cpp
+index f4f1a25..aa0f874 100644
+--- a/tools/recomp/main.cpp
++++ b/tools/recomp/main.cpp
+@@ -67,6 +67,7 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
+ //     only those it may change (interprocedural summaries, summary.cpp)
+ //   [xbe] summary_exceptions = [function, ...]  force full incoming call synchronization for these entries;
+ //     entries must be discovered functions. Included lists are combined. Existing native/SEH exclusions remain.
++//   [xbe] inline_leaf = true  inline exact ret / 32-bit GPR mov+ret leaves (requires call_summaries)
+ //   [xbe] call_keep_gprs = true or [caller, ...]  keep GPR locals that a direct callee is proven to preserve;
+ //     SIMD registers keep the normal reload policy. Requires call_summaries. Default false. Use a caller list
+ //     to avoid functions where longer live ranges increase host stack spills. No new ABI assumptions.
+@@ -145,6 +146,14 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
+         }
+     }
+     if (auto v = t["xbe"]["call_summaries"].value<bool>()) cfg.call_summaries = *v;
++    if (auto node = t["xbe"]["inline_leaf"]) {
++        auto value = node.value<bool>();
++        if (!value) {
++            std::fprintf(stderr, "%s: [xbe] inline_leaf: expected a bool\n", path.string().c_str());
++            return false;
++        }
++        cfg.inline_leaf = *value;
++    }
+     if (auto exceptions = t["xbe"]["summary_exceptions"]) {
+         auto array = exceptions.as_array();
+         if (!array) {
+@@ -342,6 +351,10 @@ int main(int argc, char** argv) {
+         return 1;
+     }
+     if (x87_dynamic) cfg.x87_static_stack = false;
++    if (cfg.inline_leaf && !cfg.call_summaries) {
++        std::fprintf(stderr, "%s: [xbe] inline_leaf requires call_summaries\n", cfg_path.string().c_str());
++        return 1;
++    }
+     if ((cfg.rep_small || !cfg.rep_small_functions.empty()) && !cfg.rep_inline) {
+         std::fprintf(stderr, "%s: [xbe] rep_small requires rep_inline\n", cfg_path.string().c_str());
+         return 1;
+-- 
+2.53.0
+

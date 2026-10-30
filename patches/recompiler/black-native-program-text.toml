@@ -1,0 +1,4 @@
+# Optional program-text scan for SDK patch 12. Requires call_summaries.
+# Static instruction counts fall, but SP/FP traffic rises; hardware timing pending.
+[xbe]
+native_source_comments = false

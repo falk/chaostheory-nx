@@ -1,0 +1,7 @@
+# Combined caller selection for SDK patches 5 + 11 (and their prerequisites).
+# Clang Cortex-A57/O2 static reductions; no measured hotness or speedup claim.
+# The copy-heavy callers use short copies; only the third uses value returns.
+[xbe]
+rep_inline = true
+rep_small = [0x001FACA0, 0x001FAD8D]
+rep_value = [0x001FE450]

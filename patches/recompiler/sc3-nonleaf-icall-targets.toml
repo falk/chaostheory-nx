@@ -1,0 +1,13 @@
+# Optional experiment using guarded-call patch 3; no leaf inlining required.
+# Selected from eight contiguous gameplay intervals (2,097,152 dispatches).
+# Guards retain ordinary dispatch for every other target. No hardware timing.
+
+# 83,466 / 83,466 observations. Caller ARM instructions 85 -> 79; SP/FP 10 -> 8.
+[[icall_target]]
+at = 0x00178D48
+target = 0x0017A9E6
+
+# 64,874 / 76,750 observations. Caller ARM instructions 90 -> 86; SP/FP 10 -> 8.
+[[icall_target]]
+at = 0x001C53D7
+target = 0x0017A9E6

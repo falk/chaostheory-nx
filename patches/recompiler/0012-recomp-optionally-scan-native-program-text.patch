@@ -1,0 +1,489 @@
+From 93fe979ff63752acbead9c0210bc31058cda5e10 Mon Sep 17 00:00:00 2001
+From: falk <30613+falk@users.noreply.github.com>
+Date: Thu, 29 Oct 2026 02:20:34 +0100
+Subject: [PATCH] recomp: optionally scan native program text
+
+---
+ harness/recomp_fuzz/test_native_scan.cpp      |  44 ++++++++
+ .../recomp_fuzz/test_native_scan_codegen.py   | 103 ++++++++++++++++++
+ tools/recomp/NATIVE_SOURCE_COMMENTS.md        |  83 ++++++++++++++
+ tools/recomp/analysis.h                       |   1 +
+ tools/recomp/main.cpp                         |  10 +-
+ tools/recomp/native_scan.cpp                  |  96 ++++++++++++++++
+ tools/recomp/native_scan.h                    |   9 ++
+ tools/recomp/summary.cpp                      |  16 +--
+ tools/recomp/summary.h                        |   5 +-
+ 9 files changed, 352 insertions(+), 15 deletions(-)
+ create mode 100644 harness/recomp_fuzz/test_native_scan.cpp
+ create mode 100644 harness/recomp_fuzz/test_native_scan_codegen.py
+ create mode 100644 tools/recomp/NATIVE_SOURCE_COMMENTS.md
+ create mode 100644 tools/recomp/native_scan.cpp
+ create mode 100644 tools/recomp/native_scan.h
+
+diff --git a/harness/recomp_fuzz/test_native_scan.cpp b/harness/recomp_fuzz/test_native_scan.cpp
+new file mode 100644
+index 0000000..a07a963
+--- /dev/null
++++ b/harness/recomp_fuzz/test_native_scan.cpp
+@@ -0,0 +1,44 @@
++#include "../../tools/recomp/native_scan.h"
++#include <cassert>
++#include <cstdio>
++#include <initializer_list>
++
++static unsigned cases;
++static void Check(const std::string& text, std::initializer_list<uint32_t> wanted) {
++    assert(NativeSourceSymbols(text, false) == std::set<uint32_t>(wanted));
++    ++cases;
++}
++int main() {
++    assert(NativeSourceSymbols("// sub_00123456\n/* sub_00123457 */") == (std::set<uint32_t>{0x123456,0x123457}));
++    assert(NativeSourceSymbols("void sub_0012\\\n3456();").empty());
++    Check("// sub_00123456\n/* sub_00123457 */", {});
++    Check("void sub_00123456(); // sub_00123457\n", {0x123456});
++    Check("X86_FUNC(sub_00123456) {}", {0x123456});
++    Check("__imp__sub_00123456(ctx, base);", {0x123456});
++    Check("sub_00123456(ctx, base); sub_00123456(ctx, base);", {0x123456});
++    Check("sub_0012345 sub_001234567 sub_00123456_x notsub_00123456 _sub_00123456", {});
++    Check("sub_00aBcDeF", {0xABCDEF});
++    Check("void sub_0012\\\n3456();", {0x123456});
++    Check("void sub_0012\\\r\n3456();", {0x123456});
++    Check("void sub_0012\\\r3456();", {0x123456});
++    Check("// sub_00123456\\\nsub_00123457\nsub_00123458();", {0x123458});
++    Check("/\\\n/ sub_00123456\nsub_00123457();", {0x123457});
++    Check("/\\\n* sub_00123456 *\\\n/ sub_00123457();", {0x123457});
++    Check("sub_0012/* hidden */3456", {});
++    Check("// sub_00123456\rsub_00123457();", {0x123457});
++    Check(R"fixture(asm("sub_00123456"); // sub_00123457)fixture", {0x123456});
++    Check(R"fixture("// sub_00123456"; /* sub_00123457 */)fixture", {0x123456});
++    Check(R"fixture("\"/* sub_00123456 */"; // sub_00123457)fixture", {0x123456});
++    Check(R"fixture('"'; '/' ; '\''; sub_00123456(); // sub_00123457)fixture", {0x123456});
++    Check(R"fixture(R"tag(// sub_00123456 /* sub_00123457 */ " )tag"; // sub_00123458)fixture", {0x123456,0x123457});
++    Check(R"fixture(u8R"(// sub_00123456)"; sub_00123457(); /* sub_00123458 */)fixture", {0x123456,0x123457});
++    Check(R"fixture(LR"__END__(/* sub_00123456 */)__END__"; // sub_00123457)fixture", {0x123456});
++    Check(R"fixture(0x1'000; int q='//'; sub_00123456(); /* sub_00123457 */)fixture", {0x123456});
++    Check(R"fixture(1.2'3e+4'5; 0x1'2p-3; '/*'; sub_00123456(); // sub_00123457)fixture", {0x123456});
++    Check("/* unterminated sub_00123456", {});
++    Check("\"unterminated // sub_00123456", {0x123456});
++    Check("R\"tag(unterminated // sub_00123456", {0x123456});
++    Check("R\"tag(before )tag\\\n\" // sub_00123456\n after )tag\"; sub_00123458(); // sub_00123457", {0x123456,0x123458});
++    Check(R"fixture(R"0123456789abcdef(// sub_00123456)0123456789abcdef"; // sub_00123457)fixture", {0x123456});
++    std::printf("native scan: %u comment/literal/splice/identifier cases passed\n", cases);
++}
+diff --git a/harness/recomp_fuzz/test_native_scan_codegen.py b/harness/recomp_fuzz/test_native_scan_codegen.py
+new file mode 100644
+index 0000000..68abdf3
+--- /dev/null
++++ b/harness/recomp_fuzz/test_native_scan_codegen.py
+@@ -0,0 +1,103 @@
++#!/usr/bin/env python3
++"""Asset-free comment/splice scanning, full-state fixture and link-guard checks."""
++import argparse
++from pathlib import Path
++import resource
++import shlex
++import struct
++import subprocess
++
++p=argparse.ArgumentParser(description=__doc__)
++p.add_argument('--before-tool',type=Path,required=True)
++p.add_argument('--tool',type=Path,required=True)
++p.add_argument('--out',type=Path,required=True)
++p.add_argument('--cxx',default='clang++')
++p.add_argument('--runner',default='')
++p.add_argument('--sanitize',action='store_true')
++resource.setrlimit(resource.RLIMIT_CORE,(0,0))
++a=p.parse_args();a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=True)
++here=Path(__file__).resolve().parent;runtime=here.parent.parent/'runtime'
++leaf,caller=0x11000,0x11006
++code=bytearray.fromhex('B82A000000 C3 53 BB44332211 F30F100500200100 E8')
++code+=struct.pack('<i',leaf-(0x11000+len(code)+4));code+=bytes.fromhex('5B C3')
++header=bytearray(0x1000);header[:4]=b'XBEH'
++for off,value in {0x104:0x10000,0x108:0x1000,0x10c:0x10000,0x118:0x10200,0x11c:1,0x120:0x10300,0x128:caller^0xa8fc57ab,0x158:0x15000^0x5b6d40b6,0x300:4,0x304:0x11000,0x308:len(code),0x30c:0x1000,0x310:len(code),0x314:0x10380}.items():struct.pack_into('<I',header,off,value)
++header[0x380:0x386]=b'.text\0';(a.out/'fixture.xbe').write_bytes(header+code)
++comments=a.out/'comments';comments.mkdir(exist_ok=True)
++(comments/'comments.cpp').write_text('// host documentation: sub_00011000\n/* sub_00011000 */\n')
++actual=a.out/'actual';actual.mkdir(exist_ok=True)
++(actual/'host.cpp').write_text('#include "cpu/x86_ops.h"\nextern "C" void sub_0001\\\n1000(X86Context& ctx,uint8_t*) {ctx.eax=1337;ctx.esp+=4;}\n')
++common=f'''[xbe]
++path="{a.out}/fixture.xbe"
++partitions=1
++call_summaries=true
++native_source_comments=false
++flag_liveness=true
++gap_fill=false
++pointer_seeds=false
++code_sections=[".text"]
++[functions]
++"0x11000"="leaf"
++'''
++def generate(name,tool,sources):
++    out=a.out/name;cfg=a.out/(name+'.toml');cfg.write_text(common.replace('[xbe]',f'[xbe]\nout="{out}"\nnative_sources=["{sources}"]'))
++    subprocess.run([str(tool.resolve()),str(cfg)],check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
++    return out
++old=generate('before',a.before_tool,comments);new=generate('after',a.tool,comments)
++row=lambda g:{int(x[0],16):x for line in (g/'x86_recomp_summaries.txt').read_text().splitlines() if (x:=line.split())}
++assert leaf not in row(old);assert row(new)[leaf][1:4]==['0000000','0000001','0000001']
++saved=common
++for setting in ('', 'native_source_comments=true\n'):
++    common=saved.replace('native_source_comments=false\n',setting)
++    default=generate('default-'+str(bool(setting)),a.tool,comments)
++    for filename in ('x86_recomp.0.cpp','x86_recomp_summaries.txt','x86_func_mapping.cpp'):
++        assert (default/filename).read_bytes()==(old/filename).read_bytes()
++common=saved
++for i,bad in enumerate(('1','"false"','[]','{}')):
++    cfg=a.out/f'bad-{i}.toml';cfg.write_text(common.replace('native_source_comments=false','native_source_comments='+bad))
++    result=subprocess.run([str(a.tool.resolve()),str(cfg)],capture_output=True,text=True)
++    assert result.returncode!=0 and 'native_source_comments' in result.stderr
++real=generate('real',a.tool,actual);assert leaf not in row(real)
++# Declarations, calls and asm-label literals stay conservative, even without definitions.
++for kind,text in [('declaration','void sub_00011000();'),('call','sub_00011000(ctx,base);'),('literal','extern void host() asm("sub_00011000");')]:
++    d=a.out/kind;d.mkdir(exist_ok=True);(d/'mention.cpp').write_text(text)
++    assert leaf not in row(generate('check-'+kind,a.tool,d))
++wraps=[]
++for mode,g in [('before',old),('after',new)]:
++    source=(g/'x86_recomp.0.cpp').read_text()
++    for addr in (leaf,caller):source=source.replace(f'__imp__sub_{addr:08X}',f'{mode}_imp_{addr:08X}').replace(f'sub_{addr:08X}',f'{mode}_sub_{addr:08X}')
++    decl=''.join(f'X86_EXTERN_FUNC({mode}_sub_{addr:08X});\n' for addr in (leaf,caller))
++    source=source.replace('#include "x86_recomp_shared.h"',f'#include "{g}/x86_recomp_shared.h"\n'+decl)
++    wrap=a.out/(mode+'.cpp');wrap.write_text(source);wraps.append(str(wrap))
++runner=a.out/'runner.cpp';runner.write_text('''#include "cpu/x86_ops.h"
++#include <cassert>
++#include <cstdio>
++#include <vector>
++extern "C" void before_imp_00011006(X86Context&,uint8_t*);
++extern "C" void after_imp_00011006(X86Context&,uint8_t*);
++int main(){
++ for(unsigned n=0;n<512;++n){
++  std::vector<uint8_t> m(0x20000),other;
++  for(unsigned i=0;i<m.size();++i)m[i]=uint8_t(i*37+n*53+i/11);
++  other=m;X86Context x;for(unsigned i=0;i<sizeof x;++i)reinterpret_cast<uint8_t*>(&x)[i]=uint8_t(n*17+i*29);
++  x.esp=0x1F000-(n%256)*16;X86Context y=x;
++  before_imp_00011006(x,m.data());after_imp_00011006(y,other.data());
++  assert(!std::memcmp(&x,&y,sizeof x)&&m==other);assert(x.eax==42);
++ }
++ std::puts("native scan fixture: 512 full-context/memory comparisons passed");
++}
++''')
++flags=shlex.split(a.cxx)+['-std=gnu++20','-O2','-fno-strict-aliasing','-ffunction-sections','-fdata-sections','-I'+str(runtime)]
++if a.sanitize:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer']
++exe=a.out/'compare';subprocess.run(flags+[str(runner)]+wraps+['-Wl,--gc-sections','-o',str(exe)],check=True)
++subprocess.run(shlex.split(a.runner)+[str(exe)],check=True)
++# The existing generated constructor rejects an unlisted real override.
++main=a.out/'main.cpp';main.write_text('int main(){return 0;}\n')
++for g,rejected in [(new,True),(real,False)]:
++    exe=a.out/('guard-reject' if rejected else 'guard-native')
++    cmd=flags+['-I'+str(g),str(g/'x86_recomp.0.cpp'),str(g/'x86_func_mapping.cpp'),str(actual/'host.cpp'),str(main),'-Wl,--gc-sections','-o',str(exe)]
++    subprocess.run(cmd,check=True)
++    result=subprocess.run(shlex.split(a.runner)+[str(exe)],capture_output=True,text=True)
++    if rejected:assert result.returncode!=0 and 'sub_00011000 is replaced by a host function but was summarised' in result.stderr,result
++    else:assert result.returncode==0,result.stderr
++print('native scan: comment-only target analysed; real/spliced/declared/called/quoted targets excluded; link guard rejects missing override and accepts declared native')
+diff --git a/tools/recomp/NATIVE_SOURCE_COMMENTS.md b/tools/recomp/NATIVE_SOURCE_COMMENTS.md
+new file mode 100644
+index 0000000..5aa4a6e
+--- /dev/null
++++ b/tools/recomp/NATIVE_SOURCE_COMMENTS.md
+@@ -0,0 +1,83 @@
++# Optional program-text native scanning
++
++```toml
++[xbe]
++native_source_comments = false
++```
++
++The default is `true`: the legacy scanner treats every textual `sub_XXXXXXXX`
++mention in `native_sources` as potentially host-replaceable, including comments.
++Omitting the option or setting it to true preserves existing generated output.
++The option accepts only a boolean and follows ordinary include/parent overrides.
++
++False scans C/C++ program text. It removes comments after physical-newline
++normalization and line splicing. Declarations, calls, `__imp__` references and
++string/character/raw literals still count conservatively. Raw delimiters are
++located against physical text so splices inside raw contents cannot expose
++literal comment markers. Numeric digit separators remain part of their number.
++It does not evaluate preprocessor conditionals, expand token-pasting macros or
++try to infer actual definitions. Names in literals remain conservative even
++when they are only diagnostic text. Unfamiliar raw literals keep the remaining
++text rather than risk dropping a real symbol.
++
++Named XDK symbols, hooks, SEH frames, catch continuations and explicit
++`summary_exceptions` keep their existing exclusions. The generated startup
++constructor still rejects any summarized function whose public symbol binds to
++a real host override rather than its generated body. This guard is unchanged.
++
++This recovers analysis opportunities; it is not an ABI assumption or a guarantee
++of faster code. Newly exposed summaries need validation. More precise summaries
++can also change register allocation and move traffic from context to host stack.
++
++## Checks and caller limits
++
++The initial SC3 scan exposed nine comment-only targets. A stronger summary check
++found one preservation disagreement in `001A1D36`, which passes a pointer to its
++saved stack area to the decompressor. `00040E2F` had no usable stack-check trials.
++The tested SC3 configuration therefore keeps both conservative:
++
++```toml
++[xbe]
++native_source_comments = false
++summary_exceptions = [0x001A1D36, 0x00040E2F]
++```
++
++Merge those entries with existing exceptions; parent arrays replace included
++arrays. The disagreement is retained as evidence, not dismissed by normal
++before/after comparisons. It does not establish a real-game ABI violation.
++Seven remaining SC3 targets and six BLACK targets have valid summary-check
++trials. BLACK's sample needs no additional exceptions from these checks.
++
++Final game-code AArch64/QEMU comparisons cover 39 SC3 functions (620 usable,
++4 excluded) and 56 BLACK functions (848 usable, 32 excluded), with zero
++differences. Stronger tests perturb inputs outside the claimed read set and
++check preservation/must-write claims: 365 valid SC3 and 384 BLACK trials report
++zero disagreements. SC3 additionally excludes 65 trials with unmatched stack
++cleanup and 18 ordinary harness exclusions in that summary check. Normalized
++inputs/NaNs, stubbed callees and exclusions limit this evidence.
++
++The Cortex-A57/O2 changed-function probe removes 44 static SC3 instructions and
++three explicit SP/FP memory instructions. BLACK removes 216 instructions but
++adds 219 SP/FP accesses. The first 77 SC3 hot functions and two BLACK partitions
++initially inspected show no instruction reduction. These are static diagnostic
++counts, not executed work or a demonstrated frame-time gain. Defaults reproduce
++all 148 SC3 and 72 BLACK files byte-identically.
++
++## Asset-free tests (Linux)
++
++```sh
++clang++ -std=c++20 -O2 -fsanitize=address,undefined \
++  tools/recomp/native_scan.cpp harness/recomp_fuzz/test_native_scan.cpp -o /tmp/native-scan
++ASAN_OPTIONS=detect_leaks=0 /tmp/native-scan
++python3 harness/recomp_fuzz/test_native_scan_codegen.py \
++  --before-tool /path/to/legacy/xbe_recomp --tool /path/to/new/xbe_recomp \
++  --out /tmp/native-scan-codegen --sanitize
++```
++
++Use `--cxx 'clang++ --target=aarch64-linux-gnu'` and
++`--runner 'qemu-aarch64 -L /usr/aarch64-linux-gnu'` for the ARM fixture.
++It compares 512 complete contexts/memory images and checks default identity,
++malformed options, declarations/calls/literals, real spliced definitions, and
++both rejection and acceptance by the generated link guard. The lexer unit checks
++comments, literals, identifier boundaries, physical line variants, splicing,
++digit separators and raw-literal edge cases.
+diff --git a/tools/recomp/analysis.h b/tools/recomp/analysis.h
+index f871674..2273c1f 100644
+--- a/tools/recomp/analysis.h
++++ b/tools/recomp/analysis.h
+@@ -59,6 +59,7 @@ struct Config {
+     bool rep_value = false;        // value-return REP helpers avoid address-taken caller register locals
+     std::set<uint32_t> rep_value_functions;
+     std::vector<std::string> native_sources;  // folders of host sources: every sub_XXXXXXXX named there may be replaced
++    bool native_source_comments = true; // opt out to scan program text rather than names in comments
+     std::set<uint32_t> native;     // ...the functions found there (main.cpp)
+     std::multimap<uint32_t, Hook> hooks;
+     std::map<uint32_t, uint32_t> function_ends;          // declared entries, exclusive decode limit or 0
+diff --git a/tools/recomp/main.cpp b/tools/recomp/main.cpp
+index efbaaab..532c97d 100644
+--- a/tools/recomp/main.cpp
++++ b/tools/recomp/main.cpp
+@@ -73,6 +73,7 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
+ //     to avoid functions where longer live ranges increase host stack spills. No new ABI assumptions.
+ //   [xbe] native_sources = ["src", ...]  host source folders (from the game folder): a function any of them names as
+ //     sub_XXXXXXXX may be replaced by a host function and is never summarised
++//   [xbe] native_source_comments = false  opt-in C/C++ program scan; keep declarations/calls/literals, ignore comments
+ //   [xbe] flag_liveness = true  a function loads at entry only the flags it may read before writing, a tail call saves
+ //     only the flags its target may read
+ //   [xbe] rep_inline = true  rep movs and rep stos work on the function's register locals (no context sync around
+@@ -227,6 +228,13 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
+     if (auto a = t["xbe"]["native_sources"].as_array())
+         for (auto& i : *a)
+             if (auto s = i.value<std::string>()) cfg.native_sources.push_back(*s);
++    if (auto node = t["xbe"]["native_source_comments"]) {
++        if (!node.is_boolean()) {
++            std::fprintf(stderr, "%s: [xbe] native_source_comments: expected a bool\n", path.string().c_str());
++            return false;
++        }
++        cfg.native_source_comments = *node.value<bool>();
++    }
+     if (auto a = t["xbe"]["code_sections"].as_array())
+         for (auto& i : *a)
+             if (auto s = i.value<std::string>()) cfg.code_sections.push_back(*s);
+@@ -393,7 +401,7 @@ int main(int argc, char** argv) {
+     if (cfg.call_summaries || cfg.flag_liveness) {
+         std::vector<std::string> dirs;
+         for (auto& d : cfg.native_sources) dirs.push_back((root / d).string());
+-        cfg.native = ScanNative(dirs);
++        cfg.native = ScanNative(dirs, cfg.native_source_comments);
+     }
+ 
+     std::ifstream f(xbe_path, std::ios::binary);
+diff --git a/tools/recomp/native_scan.cpp b/tools/recomp/native_scan.cpp
+new file mode 100644
+index 0000000..16de056
+--- /dev/null
++++ b/tools/recomp/native_scan.cpp
+@@ -0,0 +1,96 @@
++#include "native_scan.h"
++#include <algorithm>
++#include <cctype>
++#include <vector>
++
++namespace {
++std::string ProgramText(const std::string& source) {
++    // Physical line normalization and phase-two splicing precede comments.
++    std::string lines, text;
++    std::vector<size_t> physical;
++    lines.reserve(source.size());
++    for (size_t i = 0; i < source.size(); ++i) {
++        if (source[i] == '\r') {
++            if (i + 1 < source.size() && source[i + 1] == '\n') ++i;
++            lines += '\n';
++        } else lines += source[i];
++    }
++    text.reserve(lines.size());
++    for (size_t i = 0; i < lines.size(); ++i) {
++        if (lines[i] == '\\' && i + 1 < lines.size() && lines[i + 1] == '\n') ++i;
++        else { physical.push_back(i); text += lines[i]; }
++    }
++    std::string out;
++    out.reserve(text.size());
++    for (size_t i = 0; i < text.size();) {
++        if (text.compare(i, 2, "//") == 0) {
++            size_t end = text.find('\n', i + 2);
++            out += ' ';
++            i = end == std::string::npos ? text.size() : end;
++        } else if (text.compare(i, 2, "/*") == 0) {
++            size_t end = text.find("*/", i + 2);
++            out += ' '; // comments separate tokens; never join identifier halves
++            i = end == std::string::npos ? text.size() : end + 2;
++        } else if (text.compare(i, 2, "R\"") == 0) {
++            size_t open = text.find('(', i + 2);
++            // Keep unfamiliar/malformed raw literals conservatively, rather
++            // than risk removing a symbol inside one as a supposed comment.
++            if (open == std::string::npos || open - (i + 2) > 16 ||
++                text.substr(i + 2, open - i - 2).find_first_of(" )\\\t\v\f\n") != std::string::npos) {
++                out += text.substr(i);
++                break;
++            }
++            std::string close = ")" + text.substr(i + 2, open - i - 2) + "\"";
++            // Raw contents undo phase-two splicing. A physical )tag\\\n"
++            // must not become a false closing delimiter and expose literal
++            // comment markers. Keep the whole literal conservative, including
++            // its flattened spelling for possible assembly-label mentions.
++            size_t end = lines.find(close, physical[open] + 1);
++            size_t stop = end == std::string::npos ? text.size() :
++                size_t(std::lower_bound(physical.begin(), physical.end(), end + close.size()) - physical.begin());
++            out += text.substr(i, stop - i);
++            i = stop;
++        } else if (std::isdigit((unsigned char)text[i]) ||
++                   (text[i] == '.' && i + 1 < text.size() && std::isdigit((unsigned char)text[i + 1]))) {
++            // A preprocessing number can contain apostrophe separators. They
++            // must not start a character literal and expose later quoted //.
++            size_t end = i + 1;
++            while (end < text.size()) {
++                char c = text[end], prev = text[end - 1];
++                if (std::isalnum((unsigned char)c) || c == '_' || c == '.' || c == '\'' ||
++                    ((c == '+' || c == '-') && (prev == 'e' || prev == 'E' || prev == 'p' || prev == 'P'))) ++end;
++                else break;
++            }
++            out += text.substr(i, end - i);
++            i = end;
++        } else if (text[i] == '\"' || text[i] == '\'') {
++            char quote = text[i];
++            size_t end = i + 1;
++            while (end < text.size()) {
++                char c = text[end++];
++                if (c == '\\' && end < text.size()) ++end;
++                else if (c == quote) break;
++            }
++            out += text.substr(i, end - i);
++            i = end;
++        } else out += text[i++];
++    }
++    return out;
++}
++} // namespace
++
++std::set<uint32_t> NativeSourceSymbols(const std::string& source, bool scan_comments) {
++    std::set<uint32_t> out;
++    const std::string text = scan_comments ? source : ProgramText(source);
++    for (size_t p = text.find("sub_"); p != std::string::npos; p = text.find("sub_", p + 1)) {
++        if (p > 0 && (std::isalnum((unsigned char)text[p - 1]) || text[p - 1] == '_')) {
++            if (!(p >= 2 && text.compare(p - 2, 2, "__") == 0)) continue;
++        }
++        if (p + 12 > text.size()) break;
++        bool hex = true;
++        for (int i = 0; i < 8; ++i) hex &= std::isxdigit((unsigned char)text[p + 4 + i]) != 0;
++        if (!hex || (p + 12 < text.size() && (std::isalnum((unsigned char)text[p + 12]) || text[p + 12] == '_'))) continue;
++        out.insert(uint32_t(std::stoul(text.substr(p + 4, 8), nullptr, 16)));
++    }
++    return out;
++}
+diff --git a/tools/recomp/native_scan.h b/tools/recomp/native_scan.h
+new file mode 100644
+index 0000000..d72c559
+--- /dev/null
++++ b/tools/recomp/native_scan.h
+@@ -0,0 +1,9 @@
++#pragma once
++#include <cstdint>
++#include <set>
++#include <string>
++
++// By default every textual mention counts, matching the legacy scanner. With
++// scan_comments=false use C/C++ program text: declarations, calls and literals
++// still count; comments do not. No macro expansion is attempted.
++std::set<uint32_t> NativeSourceSymbols(const std::string& source, bool scan_comments = true);
+diff --git a/tools/recomp/summary.cpp b/tools/recomp/summary.cpp
+index 88f7df7..078409c 100644
+--- a/tools/recomp/summary.cpp
++++ b/tools/recomp/summary.cpp
+@@ -1,4 +1,5 @@
+ #include "summary.h"
++#include "native_scan.h"
+ 
+ #include <algorithm>
+ #include <cctype>
+@@ -1049,7 +1050,7 @@ Engine::Result Engine::Analyze(const FuncInfo& fi0) {
+ 
+ }  // namespace
+ 
+-std::set<uint32_t> ScanNative(const std::vector<std::string>& dirs) {
++std::set<uint32_t> ScanNative(const std::vector<std::string>& dirs, bool scan_comments) {
+     std::set<uint32_t> out;
+     for (const std::string& d : dirs) {
+         std::error_code ec;
+@@ -1064,17 +1065,8 @@ std::set<uint32_t> ScanNative(const std::vector<std::string>& dirs) {
+             if (ext != ".cpp" && ext != ".h" && ext != ".c" && ext != ".hpp" && ext != ".inc" && ext != ".cc") continue;
+             std::ifstream f(it->path(), std::ios::binary);
+             std::string t((std::istreambuf_iterator<char>(f)), {});
+-            for (size_t p = t.find("sub_"); p != std::string::npos; p = t.find("sub_", p + 1)) {
+-                if (p > 0 && (std::isalnum((unsigned char)t[p - 1]) || t[p - 1] == '_')) {
+-                    // __imp__sub_X is the recompiled body itself, reached on purpose: still a mention
+-                    if (!(p >= 2 && t.compare(p - 2, 2, "__") == 0)) continue;
+-                }
+-                if (p + 12 > t.size()) break;
+-                bool hex = true;
+-                for (int i = 0; i < 8; i++) hex &= std::isxdigit((unsigned char)t[p + 4 + i]) != 0;
+-                if (!hex || (p + 12 < t.size() && (std::isalnum((unsigned char)t[p + 12]) || t[p + 12] == '_'))) continue;
+-                out.insert(uint32_t(std::stoul(t.substr(p + 4, 8), nullptr, 16)));
+-            }
++            auto symbols = NativeSourceSymbols(t, scan_comments);
++            out.insert(symbols.begin(), symbols.end());
+         }
+     }
+     return out;
+diff --git a/tools/recomp/summary.h b/tools/recomp/summary.h
+index 43d8de2..cdcbf4c 100644
+--- a/tools/recomp/summary.h
++++ b/tools/recomp/summary.h
+@@ -44,5 +44,6 @@ private:
+     std::string stats_;
+ };
+ 
+-// every sub_XXXXXXXX named in the C/C++ sources below these folders: functions the host may replace
+-std::set<uint32_t> ScanNative(const std::vector<std::string>& dirs);
++// Conservative sub_XXXXXXXX mentions below these folders. The optional program
++// scan ignores comments but retains declarations, calls and literals.
++std::set<uint32_t> ScanNative(const std::vector<std::string>& dirs, bool scan_comments = true);
+-- 
+2.53.0
+

@@ -1,0 +1,4 @@
+# Optional experiment; include alongside the existing summary-enabled SC3 config.
+# The existing sc3-icall-targets.toml also enables the profiled guarded leaf path.
+[xbe]
+inline_leaf = true

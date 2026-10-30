@@ -1,0 +1,5 @@
+# Optional fragment for SDK patch 11. This caller shrinks with fewer explicit
+# SP/FP accesses in Clang's Cortex-A57/O2 output. No measured hotness/speedup claim.
+[xbe]
+rep_inline = true
+rep_value = [0x001FE450]

@@ -1,0 +1,3 @@
+# Optional SDK patch 15; default off. Selected Cortex-A57/O2 probe, no hardware speedup measured.
+[xbe]
+precise_barriers = [0x001C539B, 0x00231B72, 0x0027363C, 0x001216D7, 0x00231C00, 0x00178D32, 0x0004ACFB, 0x001E83D3, 0x001994EC]

@@ -1,0 +1,77 @@
+From 2474449a737789582801ab0822688ff234120e38 Mon Sep 17 00:00:00 2001
+From: falk <30613+falk@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 14:23:33 +0100
+Subject: [PATCH] cpu: preserve element semantics for overlapping REP MOVS
+
+---
+ harness/recomp_fuzz/test_rep_overlap.cpp | 31 ++++++++++++++++++++++++
+ runtime/cpu/x86_ops.h                    |  8 ++++--
+ 2 files changed, 37 insertions(+), 2 deletions(-)
+ create mode 100644 harness/recomp_fuzz/test_rep_overlap.cpp
+
+diff --git a/harness/recomp_fuzz/test_rep_overlap.cpp b/harness/recomp_fuzz/test_rep_overlap.cpp
+new file mode 100644
+index 0000000..3fa72a0
+--- /dev/null
++++ b/harness/recomp_fuzz/test_rep_overlap.cpp
+@@ -0,0 +1,31 @@
++// Standalone regression for overlapping bytes within one MOVS element.
++#include "cpu/x86_ops.h"
++#include <array>
++#include <cassert>
++#include <cstdio>
++
++// Keep the width dynamic so sanitizers see any invalid overlapping memcpy.
++__attribute__((noinline)) static void Check(unsigned w, unsigned n, int delta, uint32_t df, bool local) {
++    std::array<uint8_t, 1024> expected, actual;
++    for (unsigned i = 0; i < expected.size(); ++i) expected[i] = uint8_t(i * 37 + i / 7);
++    actual = expected;
++    uint32_t si = 512, di = si + delta;
++    for (unsigned i = 0; i < n; ++i) {
++        uint8_t value[4];
++        for (unsigned k = 0; k < w; ++k) value[k] = expected[si + k];
++        for (unsigned k = 0; k < w; ++k) expected[di + k] = value[k];
++        si += df ? -w : w; di += df ? -w : w;
++    }
++    X86Context ctx{};
++    ctx.esi = 512; ctx.edi = 512 + delta; ctx.ecx = n; ctx.df = df;
++    if (local) x86_rep_movsl(actual.data(), ctx.edi, ctx.esi, ctx.ecx, ctx.df, w);
++    else x86_rep_movs(ctx, actual.data(), w);
++    assert(actual == expected && ctx.esi == si && ctx.edi == di && ctx.ecx == 0 && ctx.df == df);
++}
++int main() {
++    unsigned cases = 0;
++    for (unsigned w : {1u, 2u, 4u}) for (unsigned n = 0; n <= 32; ++n)
++        for (int delta = -3; delta <= 3; ++delta) for (uint32_t df : {0u, 1u})
++            for (bool local : {false, true}) { Check(w, n, delta, df, local); ++cases; }
++    std::printf("REP MOVS intra-element overlap: %u cases passed\n", cases);
++}
+diff --git a/runtime/cpu/x86_ops.h b/runtime/cpu/x86_ops.h
+index 431101a..2126dd2 100644
+--- a/runtime/cpu/x86_ops.h
++++ b/runtime/cpu/x86_ops.h
+@@ -459,7 +459,9 @@ inline void x86_rep_movs(X86Context& ctx, uint8_t* base, uint32_t w) {
+     }
+     int32_t d = ctx.df ? -int32_t(w) : int32_t(w);
+     for (; n; n--) {
+-        std::memcpy(base + ctx.edi, base + ctx.esi, w);
++        uint32_t v;
++        std::memcpy(&v, base + ctx.esi, w);
++        std::memcpy(base + ctx.edi, &v, w);
+         ctx.esi += d;
+         ctx.edi += d;
+     }
+@@ -503,7 +505,9 @@ inline void x86_rep_movsl(uint8_t* base, uint32_t& edi, uint32_t& esi, uint32_t&
+     int32_t d = df ? -int32_t(w) : int32_t(w);
+     uint32_t s = esi, t = edi;
+     for (; n; n--) {
+-        std::memcpy(base + t, base + s, w);
++        uint32_t v;
++        std::memcpy(&v, base + s, w);
++        std::memcpy(base + t, &v, w);
+         s += d;
+         t += d;
+     }
+-- 
+2.53.0
+

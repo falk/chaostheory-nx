@@ -1,0 +1,5 @@
+# Optional program-text scan for SDK patch 12. Requires call_summaries.
+# Merge with existing summary_exceptions; included arrays are replaced by parents.
+[xbe]
+native_source_comments = false
+summary_exceptions = [0x001A1D36, 0x00040E2F]

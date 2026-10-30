@@ -1,0 +1,354 @@
+From babe58eba3771dab0dec40cf3c7d9704998fa077 Mon Sep 17 00:00:00 2001
+From: falk <30613+falk@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 23:22:31 +0100
+Subject: [PATCH] profile: rank indirect targets by bounded intervals
+
+---
+ harness/recomp_fuzz/icall_profile.py       | 73 ++++++++++++++++++----
+ harness/recomp_fuzz/test_icall_profile.cpp |  8 +++
+ harness/recomp_fuzz/test_icall_profile.py  | 35 ++++++++++-
+ runtime/cpu/dispatch.cpp                   | 17 +++--
+ runtime/cpu/icall_profile.h                |  4 +-
+ tools/recomp/ICALL_TARGETS.md              | 23 ++++---
+ 6 files changed, 132 insertions(+), 28 deletions(-)
+
+diff --git a/harness/recomp_fuzz/icall_profile.py b/harness/recomp_fuzz/icall_profile.py
+index 2bb2958..4b54bf0 100644
+--- a/harness/recomp_fuzz/icall_profile.py
++++ b/harness/recomp_fuzz/icall_profile.py
+@@ -1,11 +1,11 @@
+ #!/usr/bin/env python3
+-"""Read complete cumulative icall-profile snapshots; report dominant site targets."""
++"""Read complete interval or legacy cumulative snapshots; report dominant targets."""
+ import argparse
+ import json
+ from pathlib import Path
+ import re
+ 
+-BEGIN = re.compile(r'begin thread=([0-9A-Fa-f]+) snapshot=(\d+) pairs=(\d+) dropped=(\d+) rows=(\d+)')
++BEGIN = re.compile(r'begin thread=([0-9A-Fa-f]+) snapshot=(\d+) pairs=(\d+) dropped=(\d+) rows=(\d+)(?: start=(\d+))?')
+ ROW = re.compile(r'row thread=([0-9A-Fa-f]+) snapshot=(\d+) pc=([0-9A-Fa-f]+) target=([0-9A-Fa-f]+) count=(\d+) site_total=(\d+)')
+ END = re.compile(r'end thread=([0-9A-Fa-f]+) snapshot=(\d+)')
+ 
+@@ -18,11 +18,14 @@ def snapshots(lines, history=False):
+             continue
+         text = line.split('icall-profile: ', 1)[1].strip()
+         if m := BEGIN.fullmatch(text):
+-            thread, serial, pairs, dropped, expected = m.groups()
++            thread, serial, pairs, dropped, expected, start = m.groups()
+             key = (thread.upper(), int(serial))
+             if 0 <= int(expected) <= int(pairs) <= 65536:
+                 pending[key] = dict(thread=key[0], snapshot=key[1], pairs=int(pairs), dropped=int(dropped),
+                                     expected=int(expected), rows={}, valid=True)
++                if start is not None:
++                    pending[key]['interval_start'] = int(start)
++                    pending[key]['valid'] = 0 <= int(start) < key[1]
+         elif m := ROW.fullmatch(text):
+             thread, serial, pc, target, count, total = m.groups()
+             state = pending.get((thread.upper(), int(serial)))
+@@ -32,7 +35,7 @@ def snapshots(lines, history=False):
+             row = dict(pc=pc, target=target, count=count, site_total=total)
+             key = (pc, target)
+             if (not 0 <= pc <= 0xFFFFFFFF or not 0 <= target <= 0xFFFFFFFF or
+-                    not 0 < count <= total <= state['snapshot'] or
++                    not 0 < count <= total <= state['snapshot'] - state.get('interval_start', 0) or
+                     (key in state['rows'] and state['rows'][key] != row)):
+                 state['valid'] = False
+             else:
+@@ -42,16 +45,27 @@ def snapshots(lines, history=False):
+             state = pending.pop((thread.upper(), int(serial)), None)
+             if state is None or not state['valid'] or len(state['rows']) != state['expected']:
+                 continue
+-            totals = {}
++            totals, retained = {}, {}
+             for row in state['rows'].values():
+                 if row['pc'] in totals and totals[row['pc']] != row['site_total']:
+                     state['valid'] = False
+                 totals[row['pc']] = row['site_total']
+-            if not state['valid'] or sum(row['count'] for row in state['rows'].values()) > state['snapshot']:
++                retained[row['pc']] = retained.get(row['pc'], 0) + row['count']
++            if any(count > totals[pc] for pc, count in retained.items()):
++                state['valid'] = False
++            if not state['valid'] or sum(row['count'] for row in state['rows'].values()) > state['snapshot'] - state.get('interval_start', 0):
+                 continue
+             previous = complete.get(state['thread'])
+             state['rows'] = list(state['rows'].values())
+             del state['valid'], state['expected']
++            existing = archive.get((state['thread'], state['snapshot']))
++            if existing is not None:
++                before = {key: value for key, value in existing.items() if key != 'rows'}
++                after = {key: value for key, value in state.items() if key != 'rows'}
++                if before != after or sorted(existing['rows'], key=lambda r: (r['pc'], r['target'])) != sorted(state['rows'], key=lambda r: (r['pc'], r['target'])):
++                    raise ValueError('conflicting duplicate snapshot; separate process logs')
++            elif previous is not None and state['snapshot'] < previous['snapshot']:
++                raise ValueError('decreasing snapshot ID; separate process logs')
+             archive[(state['thread'], state['snapshot'])] = state
+             if previous is None or state['snapshot'] >= previous['snapshot']:
+                 complete[state['thread']] = state
+@@ -65,6 +79,8 @@ def snapshots(lines, history=False):
+ 
+ def window(before, after):
+     """Only subtract pairs seen in both top lists; an absent row is not zero."""
++    if 'interval_start' in before or 'interval_start' in after:
++        raise ValueError('interval snapshots must be combined, not subtracted')
+     old = {(r['pc'], r['target']): r for r in before['rows']}
+     totals = {r['pc']: r['site_total'] for r in before['rows']}
+     rows = []
+@@ -80,6 +96,23 @@ def window(before, after):
+             'end': after['snapshot'], 'dropped': max(before['dropped'], after['dropped']), 'rows': rows}
+ 
+ 
++def intervals(reports):
++    """Combine contiguous periods, retaining only pairs reported in every period."""
++    if not reports or any('interval_start' not in report for report in reports):
++        raise ValueError('expected interval reports')
++    for previous, current in zip(reports, reports[1:]):
++        if previous['thread'] != current['thread'] or previous['snapshot'] != current['interval_start']:
++            raise ValueError('missing/noncontiguous interval report')
++    tables = [{(row['pc'], row['target']): row for row in report['rows']} for report in reports]
++    common = set.intersection(*(set(table) for table in tables))
++    rows = [dict(pc=pc, target=target, count=sum(table[pc, target]['count'] for table in tables),
++                 site_total=sum(table[pc, target]['site_total'] for table in tables)) for pc, target in sorted(common)]
++    start, end = reports[0]['interval_start'], reports[-1]['snapshot']
++    return dict(thread=reports[-1]['thread'], snapshot=end-start, start=start, end=end,
++                pairs=sum(report['pairs'] for report in reports), dropped=sum(report['dropped'] for report in reports),
++                rows=rows, periods=len(reports), pairs_definition='sum of per-period distinct pair counts')
++
++
+ def candidates(snapshot, min_count=1000, min_share=0.9):
+     if snapshot['dropped']:
+         return []  # missing pairs make target fractions incomplete
+@@ -113,10 +146,10 @@ def callable_sites(gen):
+ def main():
+     p = argparse.ArgumentParser(description=__doc__)
+     p.add_argument('log', type=Path)
+-    p.add_argument('--thread', help='TLS token from the log; default: the thread with most recorded calls')
++    p.add_argument('--thread', help='thread token from the log; default: the thread with most recorded calls')
+     p.add_argument('--min-count', type=int, default=1000)
+     p.add_argument('--min-share', type=float, default=0.9)
+-    p.add_argument('--last-snapshots', type=int, default=0, help='use deltas over this many reports instead of lifetime counts')
++    p.add_argument('--last-snapshots', type=int, default=0, help='combine this many intervals; for legacy cumulative reports, subtract endpoints this many reports apart')
+     p.add_argument('--json', type=Path)
+     p.add_argument('--generated', type=Path, help='matching generated tree; filter to CALL sites and non-continuation targets')
+     p.add_argument('--hints', type=Path, help='write [[icall_target]] TOML entries (requires --generated)')
+@@ -125,8 +158,11 @@ def main():
+         p.error('min-count must be positive, min-share in 0..1, and last-snapshots nonnegative')
+     if a.hints and not a.generated:
+         p.error('--hints requires --generated to filter CALL sites and targets')
+-    with a.log.open(errors='replace') as f:
+-        history = snapshots(f, history=True)
++    try:
++        with a.log.open(errors='replace') as f:
++            history = snapshots(f, history=True)
++    except ValueError as error:
++        p.error(str(error))
+     data = {thread: reports[-1] for thread, reports in history.items()}
+     if not data:
+         p.error('no complete icall-profile snapshots')
+@@ -137,7 +173,16 @@ def main():
+         snapshot = data[token]
+     else:
+         snapshot = max(data.values(), key=lambda s: (s['snapshot'], s['thread']))
+-    if a.last_snapshots:
++    if 'interval_start' in snapshot:
++        reports = history[snapshot['thread']]
++        count = a.last_snapshots or 1
++        if len(reports) < count:
++            p.error('not enough complete snapshots for that window')
++        try:
++            snapshot = intervals(reports[-count:])
++        except ValueError as error:
++            p.error(str(error))
++    elif a.last_snapshots:
+         reports = history[snapshot['thread']]
+         if len(reports) <= a.last_snapshots:
+             p.error('not enough complete snapshots for that window')
+@@ -146,9 +191,11 @@ def main():
+     if a.generated:
+         sites, targets = callable_sites(a.generated)
+         rows = [row for row in rows if row['pc'] in sites and row['target'] in targets]
+-    print(f"thread {snapshot['thread']}: {snapshot['snapshot']} calls, {snapshot['pairs']} pairs, {snapshot['dropped']} dropped")
++    pair_label = 'pair appearances across periods' if 'periods' in snapshot else 'pairs'
++    print(f"thread {snapshot['thread']}: {snapshot['snapshot']} calls, {snapshot['pairs']} {pair_label}, {snapshot['dropped']} dropped")
+     if 'start' in snapshot:
+-        print(f"window: calls {snapshot['start']}..{snapshot['end']}; only pairs present at both endpoints")
++        presence = 'in every period' if 'periods' in snapshot else 'at both endpoints'
++        print(f"window: calls {snapshot['start']}..{snapshot['end']}; only pairs reported {presence}")
+     print('callsite  target    target calls / site calls    observed share')
+     for row in rows:
+         print(f"{row['pc']:08X}  {row['target']:08X}  {row['count']:12d} / {row['site_total']:<12d} {row['share']:8.2%}")
+diff --git a/harness/recomp_fuzz/test_icall_profile.cpp b/harness/recomp_fuzz/test_icall_profile.cpp
+index 430efda..c639031 100644
+--- a/harness/recomp_fuzz/test_icall_profile.cpp
++++ b/harness/recomp_fuzz/test_icall_profile.cpp
+@@ -33,6 +33,14 @@ int main() {
+     top = p.Top(100);
+     assert(top.size() == 3 && top[0].count == 3 && top[0].site_total == 4);
+     assert(top[1].pc == 1 && top[2].pc == 2); // deterministic tie order
++    p.Clear();
++    assert(p.Calls() == 0 && p.Pairs() == 0 && p.Dropped() == 0 && p.Top(100).empty());
++    // A gameplay period is no longer buried by a loading-period heavy hitter.
++    for (int i = 0; i < 1000; ++i) p.Record(1, 20);
++    p.Clear();
++    p.Record(4, 30); p.Record(4, 31); p.Record(4, 31);
++    top = p.Top(1);
++    assert(top[0].pc == 4 && top[0].target == 31 && top[0].count == 2 && top[0].site_total == 3);
+     X86ICallProfile other;
+     assert(other.Calls() == 0 && other.Top(100).empty());
+     X86Context a{}, b{};
+diff --git a/harness/recomp_fuzz/test_icall_profile.py b/harness/recomp_fuzz/test_icall_profile.py
+index aebe8bf..9b2a621 100644
+--- a/harness/recomp_fuzz/test_icall_profile.py
++++ b/harness/recomp_fuzz/test_icall_profile.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-from icall_profile import snapshots, candidates, window, callable_sites
++from icall_profile import snapshots, candidates, window, intervals, callable_sites
+ from pathlib import Path
+ import tempfile
+ 
+@@ -47,3 +47,36 @@ with tempfile.TemporaryDirectory() as directory:
+     (gen/'x86_func_mapping.cpp').write_text('const uint32_t X86Continuations[] = {0x21u, 0};')
+     assert callable_sites(gen) == ({0x10}, {0x20})
+ print('profile parser: cumulative snapshots, duplicates, interleaving, truncation, denominators, drops passed')
++
++def period(start, end, rows):
++    return [f'icall-profile: begin thread=C snapshot={end} pairs={len(rows)} dropped=0 rows={len(rows)} start={start}'] + [
++        f'icall-profile: row thread=C snapshot={end} pc=10 target={target:X} count={count} site_total={total}'
++        for target, count, total in rows] + [f'icall-profile: end thread=C snapshot={end}']
++
++history = snapshots(period(0, 100, [(0x20,100,100)]) +
++                    period(100,200,[(0x30,80,100),(0x31,20,100)]) +
++                    period(200,300,[(0x30,90,100)]), history=True)['C']
++w = intervals(history[-2:])
++assert w['start'] == 100 and w['end'] == 300 and w['snapshot'] == 200
++assert w['rows'] == [dict(pc=0x10,target=0x30,count=170,site_total=200)]
++assert candidates(w,1,.8)[0]['target'] == 0x30 and not candidates(w,1,.9)
++assert intervals(history[-1:])['snapshot'] == 100
++assert snapshots(period(300,400,[(0x30,90,200)])) == {} # per-period denominator, not lifetime bound
++assert snapshots(period(400,400,[])) == {}
++assert snapshots(period(0,200,[(0x30,90,100),(0x31,90,100)])) == {}
++for lines in (period(100,200,[(0x30,90,100)]) + period(0,100,[(0x30,90,100)]),
++              period(0,100,[(0x30,90,100)]) + period(0,100,[(0x30,80,100)])):
++    try:
++        snapshots(lines)
++    except ValueError:
++        pass
++    else:
++        raise AssertionError('mixed/conflicting process snapshots accepted')
++for operation in (lambda: intervals([history[0], history[2]]), lambda: window(history[0],history[1])):
++    try:
++        operation()
++    except ValueError:
++        pass
++    else:
++        raise AssertionError('missing interval or cumulative subtraction accepted')
++print('profile intervals: phase changes, contiguous aggregation, missing pairs, gaps and per-period bounds passed')
+diff --git a/runtime/cpu/dispatch.cpp b/runtime/cpu/dispatch.cpp
+index 6f91511..144e9bb 100644
+--- a/runtime/cpu/dispatch.cpp
++++ b/runtime/cpu/dispatch.cpp
+@@ -135,25 +135,30 @@ void x86_abi_check_record(uint32_t target, uint32_t nv_mask, uint32_t delta, boo
+ void x86_icall_profile_record(uint32_t pc, uint32_t target) {
+     // Keep diagnostic state out of the title's static TLS layout. Only the
+     // explicitly instrumented build pays for this lock; never hold it while logging.
+-    struct State { std::mutex lock; std::unordered_map<std::thread::id, X86ICallProfile> threads; };
++    struct Thread { X86ICallProfile interval; uint64_t completed = 0; };
++    struct State { std::mutex lock; std::unordered_map<std::thread::id, Thread> threads; };
+     static State state;
+     const auto id = std::this_thread::get_id();
+     std::vector<X86ICallProfile::Row> rows;
+-    unsigned long long snapshot, dropped;
++    unsigned long long snapshot, start, dropped;
+     size_t pairs;
+     {
+         std::lock_guard<std::mutex> lock(state.lock);
+-        auto& profile = state.threads[id];
++        auto& thread = state.threads[id];
++        auto& profile = thread.interval;
+         profile.Record(pc, target);
+         if (profile.Calls() & ((1u << 18) - 1)) return;
+         rows = profile.Top(64);
+-        snapshot = (unsigned long long)profile.Calls();
++        start = (unsigned long long)thread.completed;
++        thread.completed += profile.Calls();
++        snapshot = (unsigned long long)thread.completed;
+         dropped = (unsigned long long)profile.Dropped();
+         pairs = profile.Pairs();
++        profile.Clear();
+     }
+     const auto thread = (unsigned long long)std::hash<std::thread::id>{}(id);
+-    LOGR("icall-profile: begin thread=%llX snapshot=%llu pairs=%zu dropped=%llu rows=%zu", thread, snapshot,
+-         pairs, dropped, rows.size());
++    LOGR("icall-profile: begin thread=%llX snapshot=%llu pairs=%zu dropped=%llu rows=%zu start=%llu", thread, snapshot,
++         pairs, dropped, rows.size(), start);
+     for (const auto& row : rows)
+         LOGR("icall-profile: row thread=%llX snapshot=%llu pc=%08X target=%08X count=%llu site_total=%llu",
+              thread, snapshot, row.pc, row.target, (unsigned long long)row.count, (unsigned long long)row.site_total);
+diff --git a/runtime/cpu/icall_profile.h b/runtime/cpu/icall_profile.h
+index 8ef9bb0..345bedc 100644
+--- a/runtime/cpu/icall_profile.h
++++ b/runtime/cpu/icall_profile.h
+@@ -6,7 +6,8 @@
+ #include <vector>
+ 
+ // A collector for one host thread; synchronization belongs to the caller.
+-// Counts are cumulative. A finite pair limit bounds malformed/dynamic workloads.
++// Counts cover the current collection period. Clear starts a fresh period.
++// A finite pair limit bounds malformed/dynamic workloads.
+ class X86ICallProfile {
+ public:
+     struct Row { uint32_t pc, target; uint64_t count, site_total; };
+@@ -38,6 +39,7 @@ public:
+     uint64_t Calls() const { return calls_; }
+     uint64_t Dropped() const { return dropped_; }
+     size_t Pairs() const { return counts_.size(); }
++    void Clear() { counts_.clear(); calls_ = dropped_ = 0; }
+ private:
+     size_t limit_;
+     uint64_t calls_ = 0, dropped_ = 0;
+diff --git a/tools/recomp/ICALL_TARGETS.md b/tools/recomp/ICALL_TARGETS.md
+index a941441..f306ac7 100644
+--- a/tools/recomp/ICALL_TARGETS.md
++++ b/tools/recomp/ICALL_TARGETS.md
+@@ -14,10 +14,13 @@ icall_profile = true
+ ```
+ 
+ Regenerate and build against this SDK's runtime. Every 262,144 cached indirect
+-calls/jumps on a host thread, the runtime logs a complete cumulative snapshot of
+-its 64 most frequent `(guest instruction PC, target)` pairs. `site_total` counts
++calls/jumps on a host thread, the runtime logs a complete interval snapshot of
++its 64 most frequent `(guest instruction PC, target)` pairs, then resets the
++ranking counters. Loading-time counts therefore cannot permanently hide hot
++gameplay targets. `snapshot` remains a cumulative call ID; `start` identifies
++the preceding boundary, and row counts cover only `start..snapshot`. `site_total` counts
+ all targets at that site, including targets outside the top 64. Counters hold at
+-most 65,536 distinct pairs per host thread; overflow is reported as `dropped`.
++most 65,536 distinct pairs per host thread and interval; overflow is reported as `dropped`.
+ Diagnostic counters use a locked host-side table, without adding static TLS.
+ Logging happens after releasing that lock.
+ 
+@@ -36,10 +39,16 @@ python3 harness/recomp_fuzz/icall_profile.py mission.log \
+ 
+ By default the tool chooses the host thread with the most recorded calls, or use
+ `--thread TOKEN` from a report. It uses only complete snapshots and does not add
+-repeated cumulative reports together. `--last-snapshots` subtracts two reports;
+-only pairs present at both endpoints are usable. An absent top-list entry is
+-not treated as zero. Thus phase reports can miss newly hot pairs. Dropped data
+-disables hint generation. `--generated` filters tail jumps, direct CALLs and
++repeated reports together. With interval logs, `--last-snapshots 8` combines
++eight contiguous periods and retains only pairs reported in every period.
++Missing periods are rejected; an absent top-list row is not treated as zero.
++Use a smaller window to inspect newly hot pairs. Old cumulative logs remain
++supported: there the option subtracts endpoints eight reports apart and keeps
++only pairs present at both endpoints. Dropped data disables hint generation.
++The displayed interval pair total is a sum of per-period distinct-pair counts,
++not a count of distinct pairs across the whole window. Keep separate process
++runs in separate logs: conflicting or decreasing snapshot IDs are rejected.
++`--generated` filters tail jumps, direct CALLs and
+ catch-continuation targets before writing hints.
+ 
+ ## Specialize
+-- 
+2.53.0
+
