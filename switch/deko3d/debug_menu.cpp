@@ -36,7 +36,9 @@ constexpr Def kDefs[kCount] = {
     {"RCP clamp", "CT_RCP_CLAMP", 0, 1, false, false, "VS 1/x clamped (VS recompiled)"},
     {"Render scale", "CT_DYN_RES", 0, 2, false, false, "dynamic, or fixed 1.0 / 0.75"},
     {"Light barriers", "CT_LIGHT_BARRIERS", 0, 2, false, false, "0 full, 1 light, 2 + 3D fb copy"},
+    {"3D fb copy", "CT_FB_DRAW", 0, 1, false, false, "feedback copy: 3D draw, else 2D blit"},
     {"Glow taps", "CT_GLOW_TAPS", 0, 8, false, false, "0 = as many as cover it"},
+    {"Glow shrink", "CT_GLOW_FAST", 0, 2, false, false, "0 loop, 1 unrolled, 2 + shared taps"},
     {"Anisotropy", "CT_ANISO", 1, 16, false, false, "forced on mipmapped textures"},
     {"Alpha guard", "CT_ALPHA_GUARD", 0, 1, false, false, "alpha-only draw blends RGB 0/1"},
     {"Skip alpha-only", nullptr, 0, 1, false, false, "draws with write mask A only"},
@@ -71,6 +73,7 @@ std::string ValueText(int item, int v) {
         case kDynRes: return v == 0 ? "dynamic" : v == 1 ? "fixed 1.00" : "fixed 0.75";
         case kLightBarriers: std::snprintf(b, sizeof(b), "%d", v); return b;
         case kGlowTaps: if (!v) return "all"; std::snprintf(b, sizeof(b), "%d", v); return b;
+        case kGlowFast: return v == 0 ? "loop" : v == 1 ? "unrolled" : "shared";
         case kAniso: std::snprintf(b, sizeof(b), "%dx", v); return b;
         case kDumpNow: case kTraceNow: return "[A]";
         default: return v ? "on" : "off";

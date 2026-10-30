@@ -42,6 +42,9 @@ HOSTINC="-I$REPO/src -I$RT -I$GEN -I$H -I$H/compat -I$SW -I$DK -I$NX/include -I$
 # the image's own hooks (src/game/sc3_hooks.cpp)
 [ "$IMAGE" = sc3 ] && HOSTINC="$HOSTINC -DCT_IMAGE_SC3"
 UAMINC="-I$UAM/src/source -I$UAM/src/mesa-imported"
+# the shader compiler's identity (UAM revision and our patch): the shader cache keeps only what this one made
+UAM_ID=$({ grep -m1 '^REV=' "$REPO/switch/build-uam.sh"; cat "$REPO/switch/deko3d/uam-library.patch"; } | sha256sum | cut -c1-16)
+HOSTINC="$HOSTINC -DCT_UAM_ID=\"$UAM_ID\""
 
 # Cache both the compile configuration and headers, so verification flags and
 # SDK/header edits cannot silently link stale objects from an earlier build.

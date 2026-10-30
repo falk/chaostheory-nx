@@ -35,6 +35,7 @@ void NX_NORETURN __nx_exit(Result rc, LoaderReturnFn retaddr);
 namespace gpu {
 __attribute__((weak)) void ShutdownForExit();  // deko3d_backend.cpp; absent in the headless build
 __attribute__((weak)) bool ParkRenderThread();  // src/d3d/render_thread.cpp
+__attribute__((weak)) bool StopShaderWorker();  // switch/deko3d/shader_cache.cpp: idle, taking no more compiles
 }
 namespace audio {
 void StopOutput();  // switch_audio.cpp
@@ -165,6 +166,8 @@ void NX_NORETURN CleanExit() {
     // the render thread stops between batches: paused inside deko3d, it would hold the locks the device's
     // destruction takes
     if (gpu::ParkRenderThread && !gpu::ParkRenderThread()) Out("exit: the render thread did not stop between batches\n");
+    // the shader worker between compiles: paused in one, it could hold the heap's lock or a file on the card
+    if (gpu::StopShaderWorker && !gpu::StopShaderWorker()) Out("exit: the shader worker did not finish its compile\n");
 
     // every other thread paused, then given a moment to leave the cores it runs on
     Thread* self = threadGetSelf();

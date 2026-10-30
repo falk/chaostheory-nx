@@ -393,8 +393,26 @@ std::string Placed(const TexInfo& t, int i, const std::string& uv) {
 // a stage's fetch from texture i at 2D coordinates uv, already in texture space: the callers' bumplum[i].zw took the
 // normalized ones into the part of a target the frame drew (the deko3d backend's dynamic resolution), 1 otherwise
 std::string Tex2d(const TexInfo& t, int i, const std::string& uv) {
+    if ((t.flags & kTexWide) && (t.flags & kTexTaps))
+        return F("spreadtap%d(tex%d, %s, spread[%d].xy)", ((t.flags >> kTexTapsShift) & 7) + 1, i, uv.c_str(), i);
     if (t.flags & kTexWide) return F("spreadtap(tex%d, %s, spread[%d], 1.0)", i, uv.c_str(), i);
     return F("texture(tex%d, %s)", i, uv.c_str());
+}
+
+// spreadtap's taps written out for n per axis (kTexTaps): the same box, in the same order, every fetch independent of
+// the others. A target's texels are unorm, so the loop's saturate of each tap changed nothing
+std::string SpreadTapN(int n) {
+    std::string s = F("vec4 spreadtap%d(sampler2D t, vec2 uv, vec2 w) {\n    vec2 o = uv - w * %.1f;\n    vec4 c = vec4(0.0);\n", n,
+                      double(n - 1) * 0.5);
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++) s += F("    c += textureLod(t, o + w * vec2(%d.0, %d.0), 0.0);\n", x, y);
+    return s + F("    return c / %d.0;\n}\n", n * n);
+}
+
+// a kTexWide stage sampled projected 2D, as TexFetch's mode 1 writes it out
+bool WideProject2d(const PixelKey& k, int i) {
+    const TexInfo& t = k.tex[i];
+    return ((k.tex_modes >> (i * 5)) & 0x1F) == 1 && t.kind == kTex2D && !t.shadow && (t.flags & kTexWide);
 }
 
 // texture shader stage i, per its mode
@@ -426,6 +444,15 @@ std::string TexFetch(const PixelKey& k, int i) {
         return put(F("shadow(tex%d, %s, %s, %d)", i, Placed(t, i, F("(%s.xy / %s.w)%s", q, q, norm.c_str())).c_str(), ref.c_str(), t.shadow));
     };
     std::string s;
+    if (WideProject2d(k, i) && (t.flags & (kTexTaps | kTexShare))) {
+        // its coordinates kept (wuvN) for a later stage sharing its taps (kTexShare)
+        s = F("vec2 wuv%d = %s;\n", i, Placed(t, i, F("(%s.xy / %s.w)%s", q, q, norm.c_str())).c_str());
+        std::string fetch = Tex2d(t, i, F("wuv%d", i));
+        if (i > 0 && (t.flags & kTexShare) && WideProject2d(k, 0) && (k.tex[0].flags & (kTexTaps | kTexShare)))
+            return s + F("vec4 t%d;\nif (all(lessThan(abs(wuv%d - wuv0), abs(spread[0].xy) * 0.02))) t%d = t0;\nelse t%d = %s;\n", i, i,
+                         i, i, fetch.c_str());
+        return s + put(fetch);
+    }
     switch (mode) {
         // PS_TEXTUREMODES: 1 project2d, 2 project3d, 3 cubemap, 4 passthru, 5 clipplane, 6 and 7 bumpenvmap, 9 dot_st,
         // 0xA dot_zw, 0xD dot_str_3d, 0xE dot_str_cube, 0xF dpndnt_ar, 0x10 dpndnt_gb, 0x11 dotproduct
@@ -494,6 +521,59 @@ void alphatest(float a) {
 }
 )";
 
+// Full screen passes: the vertex shader pulls the far edges out half a console pixel (VsEpilogue) and hands on each
+// corner as drawn and as pulled (e). Taken in the unpulled triangle at the pulled corners, the texture coordinates
+// reach the pulled edges as the unpulled quad's plane extended, which is what unstretch works out per pixel; once a
+// triangle here instead of six derivatives and a division per coordinate per pixel. A corner left where it was keeps
+// its own coordinates (no barycentric weights over values that may be infinite).
+const char* kQuadGs = R"(#version 460
+layout(triangles) in;
+layout(triangle_strip, max_vertices = 3) out;
+layout(location = 0) in vec4 i_d0[];
+layout(location = 1) in vec4 i_d1[];
+layout(location = 2) in vec4 i_b0[];
+layout(location = 3) in vec4 i_b1[];
+layout(location = 4) in vec4 i_tc0[];
+layout(location = 5) in vec4 i_tc1[];
+layout(location = 6) in vec4 i_tc2[];
+layout(location = 7) in vec4 i_tc3[];
+layout(location = 8) in float i_fog[];
+layout(location = 9) noperspective in vec4 i_e[];
+layout(location = 0) out vec4 o_d0;
+layout(location = 1) out vec4 o_d1;
+layout(location = 2) out vec4 o_b0;
+layout(location = 3) out vec4 o_b1;
+layout(location = 4) out vec4 o_tc0;
+layout(location = 5) out vec4 o_tc1;
+layout(location = 6) out vec4 o_tc2;
+layout(location = 7) out vec4 o_tc3;
+layout(location = 8) out float o_fog;
+void main() {
+    vec2 a = i_e[0].xy, ab = i_e[1].xy - a, ac = i_e[2].xy - a;
+    float det = ab.x * ac.y - ac.x * ab.y;
+    for (int v = 0; v < 3; v++) {
+        vec2 p = i_e[v].zw - a;
+        bool moved = det != 0.0 && i_e[v].zw != i_e[v].xy;
+        float w1 = moved ? (p.x * ac.y - ac.x * p.y) / det : 0.0;
+        float w2 = moved ? (ab.x * p.y - p.x * ab.y) / det : 0.0;
+        float w0 = 1.0 - w1 - w2;
+        o_tc0 = moved ? w0 * i_tc0[0] + w1 * i_tc0[1] + w2 * i_tc0[2] : i_tc0[v];
+        o_tc1 = moved ? w0 * i_tc1[0] + w1 * i_tc1[1] + w2 * i_tc1[2] : i_tc1[v];
+        o_tc2 = moved ? w0 * i_tc2[0] + w1 * i_tc2[1] + w2 * i_tc2[2] : i_tc2[v];
+        o_tc3 = moved ? w0 * i_tc3[0] + w1 * i_tc3[1] + w2 * i_tc3[2] : i_tc3[v];
+        o_d0 = i_d0[v];
+        o_d1 = i_d1[v];
+        o_b0 = i_b0[v];
+        o_b1 = i_b1[v];
+        o_fog = i_fog[v];
+        gl_Position = gl_in[v].gl_Position;
+        EmitVertex();
+    }
+    EndPrimitive();
+}
+)";
+
+// quads drawn as lines (no geometry shader for them): the same per pixel
 const char* kPsQuad = R"(
 // the vertex shader hands on the pixel position as drawn and as pulled (e): the stretch taken back out
 vec4 unstretch(vec4 t, vec4 e) {
@@ -735,6 +815,8 @@ std::string FixedVertexGlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     return s;
 }
 
+const char* QuadGeometryGlsl() { return kQuadGs; }
+
 std::string PixelGlsl(const PixelKey& k, bool alpha_test) {
     std::string s = kCommon;
     s += R"(layout(location = 0) in vec4 i_d0;
@@ -751,6 +833,13 @@ layout(location = 0) out vec4 o_color;
     if (k.quad) s += "layout(location = 9) noperspective in vec4 i_e;\n";
     for (int i = 0; i < 4; i++) s += F("layout(binding = %d) uniform %s tex%d;\n", i, SamplerType(k.tex[i]), i);
     s += kPsHelpers;
+    // the written out spreadtaps this shader's stages use, one each
+    uint32_t taps_made = 0;
+    for (int i = 0; i < 4; i++) {
+        const TexInfo& t = k.tex[i];
+        int n = ((t.flags >> kTexTapsShift) & 7) + 1;
+        if ((t.flags & kTexWide) && (t.flags & kTexTaps) && !(taps_made >> n & 1)) s += SpreadTapN(n), taps_made |= 1u << n;
+    }
     if (k.quad) s += kPsQuad;
     s += "void main() {\n";
     for (int i = 0; i < 4; i++) s += k.quad ? F("    vec4 tc%d = unstretch(i_tc%d, i_e);\n", i, i) : F("    vec4 tc%d = i_tc%d;\n", i, i);

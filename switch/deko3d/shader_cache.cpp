@@ -1,10 +1,12 @@
 #include "shader_cache.h"
 
 #include <dirent.h>
+#include <malloc.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +23,27 @@ namespace {
 
 constexpr uint32_t kCodeBlock = 4u << 20;
 
+// the worker: core 0, beside the sound output (0x24, its mixer about a seventh of the core) and below it, and below
+// the main thread (0x2C) too. 0x3B is the priority Horizon time slices, so the worker neither starves the runtime's
+// threads there nor is starved by them. A compile's IR is on the heap; its stack is for the GLSL front end's recursion
+constexpr int kWorkerCore = 0;
+constexpr int kWorkerPriority = 0x3B;
+constexpr size_t kWorkerStack = 1u << 20;
+
+using Clock = std::chrono::steady_clock;
+double MsSince(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+// CT_PERF_DIAG=1: the heap each compile holds, measured (mallinfo walks the allocator's bins)
+bool HeapWanted() {
+    static const bool on = [] {
+        const char* e = std::getenv("CT_PERF_DIAG");
+        return e && *e == '1';
+    }();
+    return on;
+}
+
+ShaderCache* g_active = nullptr;  // the one with a worker, for the clean exit
+
 // DKSH: header, then the control section (control_sz bytes from the start), then the code (code_sz bytes)
 struct DkshHeader {
     uint32_t magic, header_sz, control_sz, code_sz, programs_off, num_programs;
@@ -31,6 +54,10 @@ std::string PathOf(const std::string& dir, const char* prefix, uint64_t h, const
     std::snprintf(name, sizeof(name), "/%s%016llx%s", prefix, (unsigned long long)h, ext);
     return dir + name;
 }
+
+#ifndef CT_UAM_ID
+#define CT_UAM_ID "unknown"  // switch/build.sh names the compiler
+#endif
 
 bool ReadFile(const std::string& path, std::vector<uint8_t>& out) {
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -107,12 +134,20 @@ uint32_t SafeSchedule(std::vector<uint8_t>& dksh, const DkshHeader& h) {
 
 }  // namespace
 
-bool CompileDksh(ShaderCache::Stage stage, const std::string& glsl, std::vector<uint8_t>& dksh) {
-    DekoCompiler c(stage == ShaderCache::kVertex ? pipeline_stage_vertex : pipeline_stage_fragment);
+bool CompileDksh(ShaderCache::Stage stage, const std::string& glsl, std::vector<uint8_t>& dksh, size_t* heap) {
+    const size_t before = heap ? size_t(mallinfo().uordblks) : 0;
+    DekoCompiler c(stage == ShaderCache::kVertex     ? pipeline_stage_vertex
+                   : stage == ShaderCache::kGeometry ? pipeline_stage_geometry
+                                                     : pipeline_stage_fragment);
     if (!c.CompileGlsl(glsl.c_str())) return false;
     void* data = nullptr;
     uint32_t size = 0;
     if (!c.OutputDkshToMemory(&data, &size)) return false;
+    if (heap) {
+        // the compiler's IR and code still held here, freed with it
+        size_t now = size_t(mallinfo().uordblks);
+        *heap = now > before ? now - before : 0;
+    }
     dksh.assign(static_cast<uint8_t*>(data), static_cast<uint8_t*>(data) + size);
     std::free(data);
     return size >= sizeof(DkshHeader) && !std::memcmp(dksh.data(), "DKSH", 4);
@@ -132,25 +167,58 @@ static void RemoveFiles(const std::string& dir, bool sub) {
 
 void ShaderCache::Init(DkDevice dev, const char* dir, uint32_t version) {
     dev_ = dev;
-    // one folder per generator version: a new generator starts empty and the old folders (and the flat files of the
-    // first layout) are removed, so the preload only reads shaders this build can ask for
+    // one folder per generator version, so the preload only reads shaders this build can ask for. Files are named by
+    // the hash of their source, so the newest older folder stays as a fallback: a shader whose source the new
+    // generator left alone moves over on first use (a file read, not a 60 to 600 ms compile), when the same compiler
+    // made it. Older folders and the flat files of the first layout are removed.
     mkdir(dir, 0777);
     std::string own = "g" + std::to_string(version);
     std::vector<std::string> stale;
+    uint32_t prev = 0;
     if (DIR* d = opendir(dir)) {
         while (dirent* e = readdir(d)) {
             std::string n = e->d_name;
             if (n == "." || n == ".." || n == own) continue;
-            if (e->d_type == DT_DIR && n[0] == 'g') stale.push_back(n);
-            else if (e->d_type != DT_DIR && (n.size() > 5 && (n.compare(n.size() - 5, 5, ".dksh") == 0 || n.compare(0, 5, "fail_") == 0)))
+            if (e->d_type == DT_DIR && n[0] == 'g') {
+                stale.push_back(n);
+                uint32_t v = uint32_t(std::strtoul(n.c_str() + 1, nullptr, 10));
+                if (v < version) prev = std::max(prev, v);
+            } else if (e->d_type != DT_DIR && (n.size() > 5 && (n.compare(n.size() - 5, 5, ".dksh") == 0 || n.compare(0, 5, "fail_") == 0))) {
                 std::remove((std::string(dir) + "/" + n).c_str());
+            }
         }
         closedir(d);
     }
-    for (const std::string& n : stale) RemoveFiles(std::string(dir) + "/" + n, true);
+    // the fallback holds what this compiler would make only if this compiler made it: each folder names its compiler
+    // (the build's UAM revision and patch, CT_UAM_ID), and one made by another is emptied, the current one included.
+    // A folder from before the names counts as this compiler's (the one it had then) and is named now.
+    const std::string id = CT_UAM_ID;
+    auto same_compiler = [&](const std::string& folder) {
+        std::vector<uint8_t> b;
+        if (!ReadFile(folder + "/compiler", b)) {
+            WriteFile(folder + "/compiler", id.data(), id.size());
+            return true;
+        }
+        return std::string(b.begin(), b.end()) == id;
+    };
+    const std::string keep = prev && same_compiler(std::string(dir) + "/g" + std::to_string(prev)) ? "g" + std::to_string(prev) : "";
+    for (const std::string& n : stale)
+        if (n != keep) RemoveFiles(std::string(dir) + "/" + n, true);
+    prev_ = keep.empty() ? "" : std::string(dir) + "/" + keep;
     dir_ = std::string(dir) + "/" + own;
     mkdir(dir_.c_str(), 0777);
+    if (!same_compiler(dir_)) {
+        RemoveFiles(dir_, false);
+        WriteFile(dir_ + "/compiler", id.data(), id.size());
+    }
     Preload();
+    // the stack from the heap (libnx maps it); a thread the clean exit finds and pauses as it does the others
+    ::Result rc = threadCreate(&worker_, WorkerEntry, this, nullptr, kWorkerStack, kWorkerPriority, kWorkerCore);
+    if (R_SUCCEEDED(rc)) rc = threadStart(&worker_);
+    async_ = R_SUCCEEDED(rc);
+    if (async_) g_active = this;
+    if (async_) LOGI("deko3d: shader compiles on a worker (core %d, priority 0x%X); draws wait for none", kWorkerCore, kWorkerPriority);
+    else LOGW("deko3d: no shader worker (%X): every compile blocks the render thread", rc);
 }
 
 // every DKSH an earlier run left, loaded now: a shader first used mid level then costs no file read (a cold read
@@ -216,29 +284,198 @@ bool ShaderCache::Load(const std::vector<uint8_t>& given, DkShader& out) {
     return dkShaderIsValid(&out);
 }
 
-const DkShader* ShaderCache::Get(Stage stage, const std::string& glsl) {
-    uint64_t h = Hash(glsl.data(), glsl.size(), stage);
-    auto it = shaders_.find(h);
-    if (it != shaders_.end()) return it->second.get();
+const DkShader* ShaderCache::CompileHere(Stage stage, const std::string& glsl, uint64_t h) {
+    auto t = Clock::now();
     auto sh = std::make_unique<DkShader>();
     std::vector<uint8_t> dksh;
-    std::string path = PathOf(dir_, "", h, ".dksh");
+    size_t heap = 0;
     bool ok = false;
-    if (ReadFile(path, dksh) && Load(dksh, *sh)) {
-        loaded_++;
-        ok = true;
-    } else if (CompileDksh(stage, glsl, dksh) && Load(dksh, *sh)) {
+    if (CompileDksh(stage, glsl, dksh, HeapWanted() ? &heap : nullptr) && Load(dksh, *sh)) {
         compiled_++;
-        WriteFile(path, dksh.data(), dksh.size());
+        WriteFile(PathOf(dir_, "", h, ".dksh"), dksh.data(), dksh.size());
         ok = true;
     } else {
         std::string fail = PathOf(dir_, "fail_", h, ".glsl");
         WriteFile(fail, glsl.data(), glsl.size());
         LOGE("deko3d: shader %016llx does not compile, saved as %s", (unsigned long long)h, fail.c_str());
+        stats_.failed++;
     }
+    stats_.sync++;
+    stats_.sync_ms += MsSince(t);
+    stats_.heap_peak = std::max(stats_.heap_peak, heap);
     DkShader* p = ok ? sh.get() : nullptr;
     shaders_[h] = ok ? std::move(sh) : nullptr;
     return p;
 }
+
+ShaderCache::Result ShaderCache::Request(Stage stage, const std::string& glsl, bool defer) {
+    Result r;
+    r.hash = Hash(glsl.data(), glsl.size(), stage);
+    const uint64_t h = r.hash;
+    Poll();
+    auto it = shaders_.find(h);
+    if (it != shaders_.end()) {
+        r.shader = it->second.get();
+        return r;
+    }
+    if (pending_.count(h)) return Resume(h, defer);
+    auto sh = std::make_unique<DkShader>();
+    std::vector<uint8_t> dksh;
+    std::string path = PathOf(dir_, "", h, ".dksh");
+    if (ReadFile(path, dksh) && Load(dksh, *sh)) {
+        loaded_++;
+    } else if (!prev_.empty() && ReadFile(PathOf(prev_, "", h, ".dksh"), dksh) && Load(dksh, *sh)) {
+        loaded_++;
+        WriteFile(path, dksh.data(), dksh.size());
+        std::remove(PathOf(prev_, "", h, ".dksh").c_str());
+    } else if (!async_ || !defer) {
+        r.blocked = true;
+        r.shader = CompileHere(stage, glsl, h);
+        return r;
+    } else {
+        // to the worker; the draw goes without it until Poll loads what the worker made
+        auto j = std::make_shared<Job>();
+        j->h = h;
+        j->stage = stage;
+        j->glsl = glsl;
+        pending_[h] = j;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            queue_.push_back(j);
+        }
+        work_cv_.notify_one();
+        r.pending = true;
+        return r;
+    }
+    r.shader = sh.get();
+    shaders_[h] = std::move(sh);
+    return r;
+}
+
+ShaderCache::Result ShaderCache::Resume(uint64_t h, bool defer) {
+    Result r;
+    r.hash = h;
+    Poll();
+    auto it = shaders_.find(h);
+    if (it != shaders_.end()) {
+        r.shader = it->second.get();
+        return r;
+    }
+    auto pit = pending_.find(h);
+    if (pit == pending_.end()) return r;  // never asked for: none
+    if (defer) {
+        r.pending = true;
+        return r;
+    }
+    // a draw that cannot go without it: compiled here if the worker has not started it, else its compile waited for
+    std::shared_ptr<Job> j = pit->second;
+    bool take = false;
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        if (j->state == Job::kQueued) {
+            queue_.erase(std::find(queue_.begin(), queue_.end(), j));
+            j->state = Job::kTaken;
+            take = true;
+        }
+    }
+    r.blocked = true;
+    if (take) {
+        pending_.erase(h);
+        r.shader = CompileHere(j->stage, j->glsl, h);
+        return r;
+    }
+    auto t = Clock::now();
+    {
+        std::unique_lock<std::mutex> lock(m_);
+        done_cv_.wait(lock, [&] { return j->state == Job::kDone; });
+    }
+    stats_.waits++;
+    stats_.wait_ms += MsSince(t);
+    Poll();
+    it = shaders_.find(h);
+    r.shader = it != shaders_.end() ? it->second.get() : nullptr;
+    return r;
+}
+
+void ShaderCache::Poll() {
+    if (!done_n_.load(std::memory_order_acquire)) return;
+    std::vector<std::shared_ptr<Job>> done;
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        done.swap(done_);
+        done_n_.store(0, std::memory_order_relaxed);
+    }
+    for (const auto& j : done) Finish(j);
+}
+
+// a compile the worker finished: its DKSH (written to the card there) into code memory, which this thread allocates
+void ShaderCache::Finish(const std::shared_ptr<Job>& j) {
+    pending_.erase(j->h);
+    stats_.worker++;
+    stats_.worker_ms += j->ms;
+    stats_.heap_peak = std::max(stats_.heap_peak, j->heap);
+    auto sh = std::make_unique<DkShader>();
+    bool ok = j->ok && Load(j->dksh, *sh);
+    if (j->ok && !ok) {
+        std::string fail = PathOf(dir_, "fail_", j->h, ".glsl");
+        WriteFile(fail, j->glsl.data(), j->glsl.size());
+        LOGE("deko3d: shader %016llx compiled but did not load, saved as %s", (unsigned long long)j->h, fail.c_str());
+    }
+    if (!ok) stats_.failed++;
+    if (ok) compiled_++;
+    // a shader that does not compile stays null for the run: never asked of the worker again
+    shaders_[j->h] = ok ? std::move(sh) : nullptr;
+}
+
+void ShaderCache::WorkerEntry(void* self) { static_cast<ShaderCache*>(self)->Work(); }
+
+void ShaderCache::Work() {
+    for (;;) {
+        std::shared_ptr<Job> j;
+        {
+            std::unique_lock<std::mutex> lock(m_);
+            // stopped for the exit: it waits here for good, holding nothing, when the clean exit pauses it
+            work_cv_.wait(lock, [&] { return !stop_ && !queue_.empty(); });
+            j = queue_.front();
+            queue_.pop_front();
+            j->state = Job::kRunning;
+            busy_ = true;
+        }
+        auto t = Clock::now();
+        bool ok = CompileDksh(j->stage, j->glsl, j->dksh, HeapWanted() ? &j->heap : nullptr);
+        if (ok) {
+            WriteFile(PathOf(dir_, "", j->h, ".dksh"), j->dksh.data(), j->dksh.size());
+        } else {
+            std::string fail = PathOf(dir_, "fail_", j->h, ".glsl");
+            WriteFile(fail, j->glsl.data(), j->glsl.size());
+            LOGE("deko3d: shader %016llx does not compile, saved as %s", (unsigned long long)j->h, fail.c_str());
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            j->ok = ok;
+            j->ms = MsSince(t);
+            j->state = Job::kDone;
+            done_.push_back(j);
+            done_n_.fetch_add(1, std::memory_order_release);
+            busy_ = false;
+        }
+        done_cv_.notify_all();
+    }
+}
+
+ShaderCache::Stats ShaderCache::TakeStats() {
+    Stats s = stats_;
+    stats_ = Stats{};
+    return s;
+}
+
+bool ShaderCache::StopWorker(uint32_t ms) {
+    if (!async_) return true;
+    std::unique_lock<std::mutex> lock(m_);
+    stop_ = true;
+    return done_cv_.wait_for(lock, std::chrono::milliseconds(ms), [&] { return !busy_; });
+}
+
+bool StopShaderWorker() { return !g_active || g_active->StopWorker(1000); }
 
 }  // namespace gpu

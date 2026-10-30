@@ -77,7 +77,9 @@ constexpr uint32_t kSamplerDescs = 1024;
 constexpr uint32_t kReportSlots = 4096;     // counter reports in flight: two 16 byte reports per counted draw
 constexpr uint64_t kStaleFrames = 8;        // frames a target may go unused and still be read back
 constexpr uint32_t kSpanSlots = 16;        // GPU timestamps per frame around each submitted list (start, end pairs)
-constexpr uint32_t kMarks = 192;            // GPU timestamps per frame at render target changes (per pass GPU time)
+constexpr uint32_t kMarks = 1024;           // GPU timestamps per frame at render target changes (per pass GPU time)
+constexpr uint64_t kShaderMark = 1ull << 63;  // a mark's label bit: a pixel shader's draws in a pass (kShaderFrame)
+constexpr uint64_t kShaderFrame = 300;        // CT_PERF_DIAG: one frame in this many timed by pixel shader as well
 
 using Clock = std::chrono::steady_clock;
 double Ms(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
@@ -347,6 +349,8 @@ struct Target {
     std::unique_ptr<Img> fb;      // copy read by draws that sample the target they render to
     std::unique_ptr<Img> colour;  // a depth target's bytes as a colour format reads them (DepthAsColour)
     uint64_t colour_of = ~0ull;   // img.writes when colour was converted
+    // the frames (+1) of its last two whole clears (colour: RGB, depth: Z), for the async shaders' skips
+    uint64_t cleared = 0, cleared_before = 0;
 };
 
 struct Tex {
@@ -514,10 +518,15 @@ void AlignGlow(float* texsize, float fx, float fy, uint32_t scene_w, uint32_t sc
 // the draw's shaders: what they are made from and their cache keys
 struct DrawShaders {
     bool prog = false, quad = false, fixed_transform = false;
+    bool gs = false;  // a quad of triangles: its stretch taken back out by quad_gs_ rather than in the pixel shader
     FixedKey fk;
     uint64_t vkey = 0, pkey = 0;
     const DkShader* vs = nullptr;
     const DkShader* ps = nullptr;
+    bool vs_pending = false, ps_pending = false;  // compiling on the shader worker
+    const char* keep = nullptr;                   // KeepReason, looked at once a shader is missing (keep_known)
+    bool keep_known = false;
+    bool blocked = false;                         // a shader of it compiled (or was waited for) on this thread
 };
 
 constexpr uint32_t kQuadVertices = 6;
@@ -700,6 +709,39 @@ private:
 
     // draws
     void EnsureShaders(const State& s, const Assembled& a, DrawShaders& sh);
+    // why the draw cannot go without its shaders while they compile (they compile blocking then), null when it can
+    const char* KeepReason(const State& s) const;
+    // KeepReason for the draw, worked out on the first ask: only a draw missing a shader asks
+    const char* Keep(const State& s, DrawShaders& sh) const {
+        if (!sh.keep_known) {
+            sh.keep = KeepReason(s);
+            sh.keep_known = true;
+        }
+        return sh.keep;
+    }
+    // the draw may go without its shaders while they compile
+    bool Defer(const State& s, DrawShaders& sh) const { return shaders_.Async() && !Keep(s, sh); }
+    // a draw left out while a shader of it compiles, and the base pass bookkeeping (Draw)
+    void SkipCompiling(const State& s);
+    // a target cleared whole this frame and within the few before: drawn afresh every frame (or every other, as the
+    // swap chain's buffers are), so a draw missing from it is gone with the next clear
+    bool Fresh(const Target* t) const {
+        return t && t->cleared == frame_ + 1 && t->cleared_before && frame_ + 1 - t->cleared_before <= 4;
+    }
+    void ClearedWhole(Target& t) {
+        if (t.cleared != frame_ + 1) t.cleared_before = t.cleared, t.cleared = frame_ + 1;
+    }
+    // the async shaders' draws: skipped while a shader compiles, skipped as a later pass (depth EQUAL) of a base
+    // pass skipped so, kept by reason (their shaders compiled blocking); logged each second with CT_PERF_DIAG
+    struct AsyncDraws {
+        uint64_t skipped = 0, dependent = 0, kept = 0;
+        uint64_t kept_by[6] = {};
+        double sync_ms = 0;
+    } async_;
+    const Target* base_skipped_ = nullptr;  // this frame's last base pass into this target was skipped (async)
+    uint64_t base_frame_ = 0;
+    Clock::time_point async_t_ = Clock::now();
+    void LogAsyncShaders();
     struct Stage {
         TexInfo info[4];
         const Img* img[4] = {};
@@ -763,7 +805,7 @@ private:
     dk::DrawCache<std::array<float, 4>> blend_const_cache_;
     dk::DrawCache<std::array<float, 3>> depth_bias_cache_;
     dk::DrawCache<std::array<uint32_t, 3>> stencil_cache_;
-    dk::DrawCache<std::array<const DkShader*, 2>> shader_cache_;
+    dk::DrawCache<std::array<const DkShader*, 3>> shader_cache_;
     dk::DrawCache<std::array<DkResHandle, 4>> texture_cache_;
     dk::DrawCache<DkViewport> viewport_cache_;
     dk::DrawCache<DkScissor> scissor_cache_;
@@ -777,6 +819,13 @@ private:
     // for the fragments and drops the texture cache, without the full barrier's idle GPU and L2 flush; light_clock_
     // counts both kinds. 2: feedback copies drawn by the 3D engine too (FeedbackDraw), so theirs are light as well
     int light_barriers_ = 0;
+    // CT_FB_DRAW=0: the copy of a target a draw samples while drawing into it (the glow chain's up steps, the glow
+    // composite onto the scene, the goggles' full screen passes) made by the 2D engine's blit, as before, rather than
+    // drawn by the 3D engine (FeedbackDraw). The barriers stay what the hazards ask for either way; only the engine
+    // that copies changes. The 2D engine moves about a pixel a clock: a 1280x720 copy took ~2 ms of the 640x480*
+    // passes on the console (960x540 ~1.1 ms), the 3D engine's copy a tenth of that
+    bool fb_draw_ = true;
+    bool FbDrawn() const { return fb_draw_ || light_barriers_ >= 2; }
     // CT_ALPHA_GUARD=1 (diagnostics): an alpha-only draw also blends its colour as ZERO, ONE, so a write mask the
     // GPU did not honour still leaves the colour as it was
     bool alpha_guard_ = false;
@@ -827,10 +876,11 @@ private:
     Img dummy_[4];  // 2D, 2D, 3D, cube: a stage without a texture reads (0, 0, 0, 1)
     // the title's gamma ramp (red, green, blue, 256 each) as a 256 x 1 lookup the present pass reads, when not identity
     uint8_t ramp_[768] = {};
-    bool ramp_dirty_ = false, gamma_ = false;
+    bool ramp_dirty_ = false;
     Img lut_;
     const DkShader* present_vs_ = nullptr;
     const DkShader* present_ps_ = nullptr;
+    const DkShader* quad_gs_ = nullptr;  // full screen passes drawn as triangles (dk::QuadGeometryGlsl)
     const DkShader* depth_copy_ps_ = nullptr;
     const DkShader* depth_colour_ps_ = nullptr;
     const DkShader* fb_copy_ps_ = nullptr;
@@ -846,11 +896,19 @@ private:
     bool skip_unused_ = true;
     // CT_GLOW_TAPS=<n>: at most n taps per axis where a pass shrinks an upscaled target (kTexWide), 0 as many as cover it
     uint32_t glow_taps_ = 0;
+    // CT_GLOW_FAST=<0-2>: such a stage's taps written out in its shader (1, dk::kTexTaps), and a stage sampling stage 0's
+    // image at stage 0's point takes its result (2, dk::kTexShare); 0 loops over the taps in every stage as before
+    int glow_fast_ = 2;
+    // taps per axis of kTexWide stage i (SetConstants spreads them over its box)
+    uint32_t WideTaps(const Stage& st, int i) const;
+    void ShareWideTaps(const State& s, Stage& st) const;
     uint32_t HostW(uint32_t gw) const { return std::max(1u, uint32_t(std::lround(gw * sx_))); }
     uint32_t HostH(uint32_t gh) const { return std::max(1u, uint32_t(std::lround(gh * sy_))); }
     // dynamic resolution: a scaled target is drawn in its top left dyn_ part, set per frame from the GPU's time;
     // samples scale their coordinates into that part, and the present stretches it over the display
     float dyn_ = 1.0f, dyn_target_ = 15.0f;
+    // the dynamic scale's floor (0.75, 960x540 of 1280x720) and the GPU time it holds
+    float dyn_min_ = 0.75f, dyn_target_env_ = 15.0f;
     double dyn_ms_ = 0;
     uint32_t dyn_frames_ = 0;
     // the part of a scaled target drawing writes now, at this frame's dyn_
@@ -887,6 +945,7 @@ private:
     Img* Staging(uint32_t w, uint32_t h);
 
     std::unordered_map<uint64_t, const DkShader*> vshaders_, pshaders_;
+    std::unordered_map<uint64_t, uint64_t> vpending_, ppending_;  // draw keys of shaders on the worker: their hashes
     uint64_t last_vs_key_ = 0, last_ps_key_ = 0;
     const DkShader* last_vs_ = nullptr;
     const DkShader* last_ps_ = nullptr;
@@ -953,6 +1012,15 @@ private:
     double gpu_ms_ = 0;
     std::unordered_map<uint64_t, double> pass_ms_;  // GPU ms by pass label since the last perf line
     std::string pass_seq_;                          // one frame's passes in order, for the log
+    // one frame in kShaderFrame, GPU ms and draws by pixel shader (kShaderMark labels), what each is, and the frames
+    struct ShaderTime {
+        double ms = 0;
+        uint32_t draws = 0;
+    };
+    std::unordered_map<uint64_t, ShaderTime> shader_ms_;
+    std::unordered_map<uint64_t, std::string> shader_what_;
+    uint32_t shader_frames_ = 0;
+    uint64_t shader_marked_ = 0;  // the label of the frame's last shader mark, 0 after a pass mark
     // CT_RENDER_DIAG=1: the census of what draws use, the pass and draw descriptions, target dumps with the shots
     bool diag_ = false;
     // CT_PERF_DIAG=1 (or the render diagnostics): the GPU time of each pass, a timestamp at each target change
@@ -1013,11 +1081,14 @@ bool DekoBackend::Init(uint32_t width, uint32_t height) {
         if (const char* e = std::getenv("CT_ALPHA_GUARD"); e && *e == '1') alpha_guard_ = true, LOGI("deko3d: alpha guard on");
         if (const char* e = std::getenv("CT_ANISO"); e && *e) aniso_ = uint32_t(std::clamp(std::atoi(e), 1, 16));
         if (const char* e = std::getenv("CT_GLOW_TAPS"); e && *e) glow_taps_ = uint32_t(std::clamp(std::atoi(e), 1, 8));
-        if (light_barriers_ || !skip_unused_ || glow_taps_)
-            LOGI("deko3d: light barriers %d, unused stages skipped %d, glow taps %u", light_barriers_, int(skip_unused_), glow_taps_);
+        if (const char* e = std::getenv("CT_GLOW_FAST"); e && *e >= '0' && *e <= '2') glow_fast_ = *e - '0';
+        if (const char* e = std::getenv("CT_FB_DRAW"); e && *e == '0') fb_draw_ = false, LOGI("deko3d: feedback copies blitted");
+        if (light_barriers_ || !skip_unused_ || glow_taps_ || glow_fast_ != 2)
+            LOGI("deko3d: light barriers %d, unused stages skipped %d, glow taps %u, glow shrink %d", light_barriers_,
+                 int(skip_unused_), glow_taps_, glow_fast_);
         // a fixed render scale (0.75 to 1) in place of the dynamic one
         if (const char* e = std::getenv("CT_DYN_RES"); e && *e) {
-            dyn_ = std::clamp(float(std::atof(e)), 0.75f, 1.0f);
+            dyn_ = std::clamp(float(std::atof(e)), std::min(dyn_min_, 0.75f), 1.0f);
             dyn_target_ = 0;
         }
 #ifdef CT_ROI_BUILD
@@ -1097,8 +1168,12 @@ bool DekoBackend::Init(uint32_t width, uint32_t height) {
         for (uint32_t f = 0; f < (type == DkImageType_Cubemap ? 6u : 1u); f++) UploadPixels(dummy_[k], 0, f, black, 4, 1, 1, 1, 4, 1);
     }
     CreateImage(lut_, DkImageType_2D, DkImageFormat_BGRA8_Unorm, 256, 1, 1, 1, DkImageFlags_Usage2DEngine);
+    // the present samples it whether or not the title set a ramp: the identity until it does
+    for (int i = 0; i < 768; i++) ramp_[i] = uint8_t(i);
+    ramp_dirty_ = true;
     present_vs_ = shaders_.Get(ShaderCache::kVertex, kPresentVs);
     present_ps_ = shaders_.Get(ShaderCache::kFragment, kPresentPs);
+    quad_gs_ = shaders_.Get(ShaderCache::kGeometry, dk::QuadGeometryGlsl());
     Submit(true);
     if (FILE* f = std::fopen("sdmc:/switch/chaostheory/shots", "r")) {
         unsigned every = 0;
@@ -1112,7 +1187,9 @@ bool DekoBackend::Init(uint32_t width, uint32_t height) {
         v[dbgmenu::kRcpClamp] = dk::g_rcp_clamp;
         v[dbgmenu::kDynRes] = dyn_target_ > 0 ? 0 : dyn_ >= 0.875f ? 1 : 2;
         v[dbgmenu::kLightBarriers] = light_barriers_;
+        v[dbgmenu::kFbDraw] = fb_draw_;
         v[dbgmenu::kGlowTaps] = int(glow_taps_);
+        v[dbgmenu::kGlowFast] = glow_fast_;
         v[dbgmenu::kAniso] = int(aniso_);
         v[dbgmenu::kAlphaGuard] = alpha_guard_;
         v[dbgmenu::kAutoDiag] = 1;
@@ -1203,23 +1280,39 @@ void DekoBackend::BeginFrame() {
             last_gpu_ms_ = ms;
             DynamicResolution(ms);
         }
-        // each pass from its mark to the next, the last to the frame's end
+        // each pass from its mark to the next, the last to the frame's end; a shader mark's time is its pass's too
+        uint64_t pass = 0;
+        bool shaders = false;
         for (size_t m = 0; m < slot.marks.size(); m++) {
             uint64_t t0, t1;
             std::memcpy(&t0, reports_mem_.cpu + MarkSlot(uint32_t(m)) * 16 + 8, 8);
             if (m + 1 < slot.marks.size()) std::memcpy(&t1, reports_mem_.cpu + MarkSlot(uint32_t(m + 1)) * 16 + 8, 8);
             else t1 = b;
-            if (t1 > t0) pass_ms_[slot.marks[m]] += double(t1 - t0) * 625.0 / 384.0 / 1e6;
+            double ms = t1 > t0 ? double(t1 - t0) * 625.0 / 384.0 / 1e6 : 0.0;
+            if (slot.marks[m] & kShaderMark) {
+                ShaderTime& st = shader_ms_[slot.marks[m]];
+                st.ms += ms;
+                st.draws += slot.mark_draws[m] & 0xFFFF;
+                shaders = true;
+                if (pass) pass_ms_[pass] += ms;
+                continue;
+            }
+            pass = slot.marks[m];
+            pass_ms_[pass] += ms;
             if (((diag_ && auto_diag_) || passes_) && frame_ % 300 == 0 && m < 48) {
                 // a frame's passes in order, every few seconds
                 char one[96];
                 uint64_t l = slot.marks[m];
-                std::snprintf(one, sizeof(one), " [%zu %ux%u%s%s %u/%u %.2f]", m, uint32_t(l >> 32), uint32_t(l >> 16) & 0xFFFF,
-                              l & 4 ? "*" : "", l & 2 ? "+z" : "", slot.mark_draws[m] & 0xFFFF, slot.mark_draws[m] >> 16,
+                char what[32];
+                if (l == 1 || l == 5) std::snprintf(what, sizeof(what), "%s", l == 1 ? "present" : "display-wait");
+                else std::snprintf(what, sizeof(what), "%ux%u%s%s", uint32_t(l >> 32), uint32_t(l >> 16) & 0xFFFF, l & 4 ? "*" : "",
+                                   l & 2 ? "+z" : "");
+                std::snprintf(one, sizeof(one), " [%zu %s %u/%u %.2f]", m, what, slot.mark_draws[m] & 0xFFFF, slot.mark_draws[m] >> 16,
                               t1 > t0 ? double(t1 - t0) * 625.0 / 384.0 / 1e6 : 0.0);
                 pass_seq_ += one;
             }
         }
+        if (shaders) shader_frames_++;
         if (!pass_seq_.empty()) {
             LOGI("deko3d: passes (target draws/blended ms):%s", pass_seq_.c_str());
             pass_seq_.clear();
@@ -1309,8 +1402,10 @@ void DekoBackend::Submit(bool wait) {
     if (Cur().spans % 2 == 0 && Cur().spans + 2 < kSpanSlots) SpanTimestamp();
 }
 
+// every engine's work done and the texture cache dropped; L2 stays: it is shared by every GPU engine, and deko3d
+// invalidates it at each queue flush for what the CPU wrote
 void DekoBackend::Barrier() {
-    dkCmdBufBarrier(cmd_, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    dkCmdBufBarrier(cmd_, DkBarrier_Full, DkInvalidateFlags_Image);
     clock_++;
     light_clock_++;
     perf_.barriers++;
@@ -1666,15 +1761,65 @@ void DekoBackend::EnsureShaders(const State& s, const Assembled& a, DrawShaders&
         sh.vs = vit->second;
     } else {
         auto t = Clock::now();
-        std::string src = sh.prog ? dk::VertexProgramGlsl(s.vs->program, a.regs, a.decode, sh.quad)
-                                  : dk::FixedVertexGlsl(a.regs, a.pretransformed, a.decode, sh.fk, sh.quad);
-        sh.vs = shaders_.Get(ShaderCache::kVertex, src);
-        vshaders_[sh.vkey] = sh.vs;
+        ShaderCache::Result r;
+        auto pv = vpending_.find(sh.vkey);
+        if (pv != vpending_.end()) {
+            r = shaders_.Resume(pv->second, Defer(s, sh));
+        } else {
+            std::string src = sh.prog ? dk::VertexProgramGlsl(s.vs->program, a.regs, a.decode, sh.quad)
+                                      : dk::FixedVertexGlsl(a.regs, a.pretransformed, a.decode, sh.fk, sh.quad);
+            r = shaders_.Request(ShaderCache::kVertex, src, Defer(s, sh));
+        }
         perf_.compile += Ms(t);
+        if (r.blocked && shaders_.Async()) {
+            async_.sync_ms += Ms(t);
+            sh.blocked = true;
+        }
+        if (r.pending) {
+            vpending_[sh.vkey] = r.hash;
+            sh.vs_pending = true;
+            return;
+        }
+        if (pv != vpending_.end()) vpending_.erase(pv);
+        sh.vs = r.shader;
+        vshaders_[sh.vkey] = sh.vs;
         perf_.compiles++;
     }
     last_vs_key_ = sh.vkey;
     last_vs_ = sh.vs;
+}
+
+// a base pass (depth tested and written, not EQUAL) left out while its shader compiles: its later passes (EQUAL) are
+// left out too (Draw)
+void DekoBackend::SkipCompiling(const State& s) {
+    async_.skipped++;
+    const bool tested = draw_ds_ && s.rs[kRsZEnable];
+    if (tested && Simple(s, kMZFunc) != 0x202 && Simple(s, kMZWriteEnable)) base_skipped_ = draw_rt_, base_frame_ = frame_;
+}
+
+const char* const kKeepReasons[6] = {"occlusion query", "stencil writes", "no colour writes", "no colour target", "kept colour target",
+                                     "kept depth target"};
+
+// the draws that never go without their shaders: anything a skip would leave wrong past the frame, or that later
+// passes of this frame read back as more than a missing object
+const char* DekoBackend::KeepReason(const State& s) const {
+    // the title reads the samples counted (visibility, lens flares): a skipped draw would report none
+    if (s.simple[kMCountEnable >> 2]) return kKeepReasons[0];
+    // stencil passes (shadow volumes, masks): what they write decides which pixels later draws touch. A draw that
+    // only tests the stencil (every op KEEP, or nothing written) leaves it as it was
+    if (draw_ds_ && s.rs[kRsStencilEnable] && uint8_t(Simple(s, kMStencilWriteMask)) &&
+        (StencilOp(s.rs[kRsStencilFail]) != DkStencilOp_Keep || StencilOp(Simple(s, kMStencilZFail)) != DkStencilOp_Keep ||
+         StencilOp(Simple(s, kMStencilPass)) != DkStencilOp_Keep))
+        return kKeepReasons[1];
+    // depth only or alpha only: the depth an EQUAL multipass tests against, the destination alpha a light pass
+    // blends by; the light passes would draw over what their base laid down wrongly
+    if (!(Simple(s, kMColorWriteEnable) & 0x00010101)) return kKeepReasons[2];
+    if (!draw_rt_) return kKeepReasons[3];
+    // a target not cleared whole every frame keeps what is drawn into it: render to texture, feedback, the glow
+    // chain's persistence, once drawn textures, so a missing draw would stay in it
+    if (!Fresh(draw_rt_)) return kKeepReasons[4];
+    if (draw_ds_ && !Fresh(draw_ds_)) return kKeepReasons[5];
+    return nullptr;
 }
 
 // --- textures ---
@@ -1851,19 +1996,21 @@ void DekoBackend::BindTexture(const State& s, int i, Stage& st, bool sampled) {
             st.wide[i] = k;
             st.blur[i] = blur;
             info.flags |= kTexWide;
+            if (uint32_t n = WideTaps(st, i); glow_fast_ >= 1 && n <= 8)
+                info.flags |= dk::kTexTaps | uint8_t((n - 1) << dk::kTexTapsShift);
         }
         if (!sampled) return;
         if (&t == bound_rt_) {
             // the console reads the pixels it is about to overwrite: the draw samples a copy
             if (!t.fb) {
                 t.fb = std::make_unique<Img>();
-                uint32_t flags = DkImageFlags_Usage2DEngine | (light_barriers_ >= 2 ? DkImageFlags_UsageRender : 0);
+                uint32_t flags = DkImageFlags_Usage2DEngine | (FbDrawn() ? DkImageFlags_UsageRender : 0);
                 if (!CreateImage(*t.fb, DkImageType_2D, t.img.fmt, t.img.w, t.img.h, 1, 1, flags)) {
                     t.fb.reset();
                     return;
                 }
             }
-            if (light_barriers_ >= 2 && FeedbackDraw(t)) {
+            if (FbDrawn() && FeedbackDraw(t)) {
                 census_.fb_copies++;
                 census_.fb_mb += AW(t) * AH(t) * 4 / 1048576.0;
                 st.img[i] = t.fb.get();
@@ -1888,6 +2035,54 @@ void DekoBackend::BindTexture(const State& s, int i, Stage& st, bool sampled) {
     }
     if (sampled) st.img[i] = BindGuestTexture(s, i, d, fi, st);
     else if (fi.depth) info.shadow = ShadowDepthKind(d.format);
+}
+
+// a 3 console texel box per tap keeps the console chain's glow width and brightness; a blur's taps are 7/6 texel apart,
+// so each covers that much, a sample per host texel
+constexpr float kGlowBoxTexels = 3.0f, kBlurTapTexels = 7.0f / 6;
+
+uint32_t DekoBackend::WideTaps(const Stage& st, int i) const {
+    float fw = st.blur[i] ? kBlurTapTexels : kGlowBoxTexels;
+    float n = std::ceil(fw * st.wide[i] * (st.blur[i] ? 1.0f : 0.5f));
+    if (glow_taps_) n = std::min(n, float(glow_taps_));
+    return uint32_t(std::max(n, 1.0f));
+}
+
+// CT_GLOW_FAST=2: stages 1 to 3 reading what stage 0 reads, a kTexWide target through the same sampler state, may take
+// stage 0's taps (dk::kTexShare): the shader compares the coordinates per pixel, so a stage offset by more than a
+// fiftieth of a tap still fetches its own. Chaos Theory's first glow step samples the scene four times a few
+// thousandths of a texel apart (offsets meant for normalized coordinates, given to a linear texture's texel ones)
+void DekoBackend::ShareWideTaps(const State& s, Stage& st) const {
+    if (!(st.info[0].flags & kTexWide) || !st.img[0]) return;
+    // the sampler state a fetch at LOD 0 from a target (one level, no depth compare) depends on: the filters, the
+    // address modes, the border colour, the anisotropy when asked for, and the LOD clamp and bias only where they could
+    // choose between different minifying and magnifying filters
+    auto same_sampler = [&](size_t i) {
+        const auto& a = s.tss[i];
+        const auto& b = s.tss[0];
+        bool same = a[kTssAddressU] == b[kTssAddressU] && a[kTssAddressV] == b[kTssAddressV] &&
+                    a[kTssMagFilter] == b[kTssMagFilter] && a[kTssMinFilter] == b[kTssMinFilter];
+        if (a[kTssAddressU] == 4 || a[kTssAddressV] == 4) same = same && a[kTssBorderColor] == b[kTssBorderColor];  // D3DTADDRESS_BORDER
+        if (a[kTssMinFilter] == 3 || a[kTssMagFilter] == 3) same = same && a[kTssMaxAnisotropy] == b[kTssMaxAnisotropy];
+        if ((a[kTssMinFilter] >= 2) != (a[kTssMagFilter] >= 2))
+            same = same && a[kTssMipLodBias] == b[kTssMipLodBias] && a[kTssMaxMipLevel] == b[kTssMaxMipLevel];
+        return same;
+    };
+    for (int i = 1; i < 4; i++) {
+        const TexInfo& a = st.info[i];
+        const TexInfo& b = st.info[0];
+        bool same = st.img[i] == st.img[0] && st.img[i]->levels == 1 && a.flags == b.flags && a.kind == b.kind && a.rect == b.rect &&
+                    !a.shadow && !b.shadow && st.wide[i] == st.wide[0] && st.blur[i] == st.blur[0] &&
+                    st.desc[i].width == st.desc[0].width && st.desc[i].height == st.desc[0].height && st.fx[i] == st.fx[0] &&
+                    st.fy[i] == st.fy[0] && st.kx[i] == st.kx[0] && st.ky[i] == st.ky[0] && st.hw[i] == st.hw[0] &&
+                    st.hh[i] == st.hh[0] && same_sampler(size_t(i));
+        if (same) st.info[i].flags |= dk::kTexShare;
+        if (diag_ && !same && (a.flags & kTexWide) && st.img[i] == st.img[0])
+            LOG_FIRST(8, "deko3d: glow stage %d not shared with stage 0 (flags %02X/%02X, tss filters %u/%u %u/%u address %u/%u %u/%u)", i,
+                      a.flags, b.flags, s.tss[size_t(i)][kTssMinFilter], s.tss[0][kTssMinFilter], s.tss[size_t(i)][kTssMagFilter],
+                      s.tss[0][kTssMagFilter], s.tss[size_t(i)][kTssAddressU], s.tss[0][kTssAddressU], s.tss[size_t(i)][kTssAddressV],
+                      s.tss[0][kTssAddressV]);
+    }
 }
 
 // D3DTEXF: 1 point, 2 linear, 3 anisotropic
@@ -2091,13 +2286,10 @@ void DekoBackend::SetConstants(const State& s, const DrawShaders& sh, const Stag
                 c.texsize[i][2] = -0.5f / (st.hw[i] ? st.hw[i] : float(d.width) * st.kx[i]);
                 c.texsize[i][3] = -0.5f / (st.hh[i] ? st.hh[i] : float(d.height) * st.ky[i]);
             }
-            // a 3 console texel box per tap keeps the console chain's glow width and brightness; a blur's taps are
-            // 7/6 texel apart, so each covers that much, a sample per host texel
+            // a box of taps per stage (WideTaps)
             if (st.wide[i] > 0) {
-                constexpr float kGlowBoxTexels = 3.0f, kBlurTapTexels = 7.0f / 6;
                 float fw = st.blur[i] ? kBlurTapTexels : kGlowBoxTexels;
-                float n = std::ceil(fw * st.wide[i] * (st.blur[i] ? 1.0f : 0.5f));
-                if (glow_taps_) n = std::min(n, float(glow_taps_));
+                float n = float(WideTaps(st, i));
                 c.spread[i][0] = fw / (n * float(d.width)) * st.fx[i];
                 c.spread[i][1] = fw / (n * float(d.height)) * st.fy[i];
                 c.spread[i][2] = n;
@@ -2313,7 +2505,7 @@ bool DekoBackend::DepthCopy(const State& s) {
     Hazard(src.img, Access::Sample);
     BindRenderTargets(nullptr, &dst);
     const DkShader* stages[] = {present_vs_, ps};
-    dkCmdBufBindShaders(cmd_, DkStageFlag_Vertex | DkStageFlag_Fragment, stages, 2);
+    dkCmdBufBindShaders(cmd_, DkStageFlag_GraphicsMask, stages, 2);
     DkSampler sampler;
     dkSamplerDefaults(&sampler);
     sampler.wrapMode[0] = sampler.wrapMode[1] = sampler.wrapMode[2] = DkWrapMode_ClampToEdge;
@@ -2380,7 +2572,7 @@ Img* DekoBackend::DepthAsColour(Target& z) {
     dkCmdBufBindRenderTargets(cmd_, colors, 1, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
     const DkShader* stages[] = {present_vs_, ps};
-    dkCmdBufBindShaders(cmd_, DkStageFlag_Vertex | DkStageFlag_Fragment, stages, 2);
+    dkCmdBufBindShaders(cmd_, DkStageFlag_GraphicsMask, stages, 2);
     DkSampler sampler;
     dkSamplerDefaults(&sampler);
     sampler.minFilter = sampler.magFilter = DkFilter_Nearest;
@@ -2439,7 +2631,7 @@ bool DekoBackend::FeedbackDraw(Target& t) {
     dkCmdBufBindRenderTargets(cmd_, colors, 1, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
     const DkShader* stages[] = {present_vs_, fb_copy_ps_};
-    dkCmdBufBindShaders(cmd_, DkStageFlag_Vertex | DkStageFlag_Fragment, stages, 2);
+    dkCmdBufBindShaders(cmd_, DkStageFlag_GraphicsMask, stages, 2);
     DkSampler sampler;
     dkSamplerDefaults(&sampler);
     sampler.minFilter = sampler.magFilter = DkFilter_Nearest;
@@ -2595,6 +2787,7 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
     sh.prog = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
     bool points = a.topology == Topology::Points;
     sh.quad = count <= kQuadVertices && !s.rs[kRsZEnable] && !points;
+    sh.gs = sh.quad && a.topology == Topology::Triangles && quad_gs_;
     draw_quad_ = sh.quad;
     sh.fixed_transform = !sh.prog && !a.pretransformed;
     if (!sh.prog) sh.fk = MakeFixedKey(s);
@@ -2606,11 +2799,18 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
     if (!sh.prog) sh.vkey = Hash(&sh.fk, sizeof(sh.fk), sh.vkey);
     sh.vkey ^= rcp_salt_;
     EnsureShaders(s, a, sh);
+    // a vertex shader still compiling: left out before its textures are bound (uploads, feedback copies)
+    if (sh.vs_pending) {
+        SkipCompiling(s);
+        fate = "shader compiling";
+        return;
+    }
 
     Stage st;
     auto tb = Clock::now();
     const uint32_t sampled = skip_unused_ ? SampledStages(s) : 0xF;
     for (int i = 0; i < 4; i++) BindTexture(s, i, st, (sampled >> i) & 1);
+    if (glow_fast_ >= 2) ShareWideTaps(s, st);
     perf_.bind += Ms(tb);
     // a feedback copy, an upload or a depth conversion may have changed the binding: the same targets again (the
     // textures neither make nor free any)
@@ -2622,15 +2822,32 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
         fate = "menu skip";
         return;
     }
-    pk.quad = sh.quad;
+    pk.quad = sh.quad && !sh.gs;
     bool atest = Simple(s, kMAlphaTestEnable) != 0;
     sh.pkey = Hash(&pk, sizeof(pk)) ^ (atest ? 0 : 0xA1FA7E57ull);
     if (last_ps_ && last_ps_key_ == sh.pkey) {
         sh.ps = last_ps_;
     } else {
         auto pit = pshaders_.find(sh.pkey);
+        auto pp = ppending_.find(sh.pkey);
         if (pit != pshaders_.end()) {
             sh.ps = pit->second;
+        } else if (pp != ppending_.end()) {
+            auto t = Clock::now();
+            ShaderCache::Result r = shaders_.Resume(pp->second, Defer(s, sh));
+            perf_.compile += Ms(t);
+            if (r.blocked) {
+                async_.sync_ms += Ms(t);
+                sh.blocked = true;
+            }
+            if (r.pending) {
+                sh.ps_pending = true;
+            } else {
+                ppending_.erase(pp);
+                sh.ps = r.shader;
+                pshaders_[sh.pkey] = sh.ps;
+                perf_.compiles++;
+            }
         } else {
             auto t = Clock::now();
             std::string glsl = dk::PixelGlsl(pk, atest);
@@ -2645,13 +2862,25 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
                 if (at != std::string::npos)
                     glsl.insert(at + 15, "\no_color = vec4(fract((tc0.xy / tc0.w) / texsize[0].xy), isnan(tc0.x) ? 1.0 : 0.0, 1.0);\n");
             }
-            sh.ps = shaders_.Get(ShaderCache::kFragment, glsl);
-            pshaders_[sh.pkey] = sh.ps;
+            ShaderCache::Result r = shaders_.Request(ShaderCache::kFragment, glsl, Defer(s, sh));
             perf_.compile += Ms(t);
-            perf_.compiles++;
+            if (r.blocked && shaders_.Async()) {
+                async_.sync_ms += Ms(t);
+                sh.blocked = true;
+            }
+            if (r.pending) {
+                ppending_[sh.pkey] = r.hash;
+                sh.ps_pending = true;
+            } else {
+                sh.ps = r.shader;
+                pshaders_[sh.pkey] = sh.ps;
+                perf_.compiles++;
+            }
         }
-        last_ps_key_ = sh.pkey;
-        last_ps_ = sh.ps;
+        if (!sh.ps_pending) {
+            last_ps_key_ = sh.pkey;
+            last_ps_ = sh.ps;
+        }
     }
     if (diag_ && Traced()) {
         static std::unordered_set<uint64_t> listed;
@@ -2682,6 +2911,30 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
         fate = "skipped";
         return;
     }
+    if (sh.blocked && sh.keep) {
+        async_.kept++;
+        for (int i = 0; i < 6; i++)
+            if (sh.keep == kKeepReasons[i]) async_.kept_by[i]++;
+    }
+    if (shaders_.Async()) {
+        // a base pass (depth tested and written, not EQUAL) and the later passes over it (EQUAL): with the base
+        // skipped while its shader compiles, its later passes are too, so a light pass never lands on what another
+        // object left in the depth and the destination alpha
+        const bool tested = draw_ds_ && s.rs[kRsZEnable];
+        const bool equal = tested && Simple(s, kMZFunc) == 0x202;  // GL_EQUAL
+        const bool base = tested && !equal && Simple(s, kMZWriteEnable);
+        if (sh.ps_pending) {
+            SkipCompiling(s);
+            fate = "shader compiling";
+            return;
+        }
+        if (base) base_skipped_ = nullptr;
+        if (equal && base_skipped_ == draw_rt_ && base_frame_ == frame_ && !Keep(s, sh)) {
+            async_.dependent++;
+            fate = "base pass compiling";
+            return;
+        }
+    }
     if (!sh.vs || !sh.ps) {
         census_.drop_shader++;
         fate = !sh.vs ? "no vertex shader" : "no pixel shader";
@@ -2706,10 +2959,26 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
              a.index_count, int(sh.quad), Simple(s, kMBlendEnable), Simple(s, kMSrcBlend), Simple(s, kMDestBlend), s.rs[kRsZEnable],
              pk.programmable, pk.count, pk.final_abcd, pk.final_efg, tx);
     }
+    if (passes_ && frame_ % kShaderFrame == kShaderFrame / 2 && bound_rt_ && Cur().marks.size() + 64 < kMarks) {
+        // the frame timed by pixel shader: a mark where the shader changes within a pass
+        uint64_t label = kShaderMark | (sh.pkey & ~kShaderMark);
+        if (label != shader_marked_) {
+            Mark(label);
+            shader_marked_ = label;
+            if (!shader_what_.count(label)) {
+                char what[160];
+                std::snprintf(what, sizeof(what), "%ux%u%s %s c%X modes %X%s%s blend %X/%X", bound_rt_->gw, bound_rt_->gh,
+                              bound_ds_ ? "+z" : "", pk.programmable ? "ps" : "ff", pk.count, pk.programmable ? pk.tex_modes : pk.ff[0][0],
+                              sh.quad ? (sh.gs ? " quad-gs" : " quad") : "", pk.alphakill ? " kill" : "",
+                              Simple(s, kMBlendEnable) ? Simple(s, kMSrcBlend) : 0, Simple(s, kMBlendEnable) ? Simple(s, kMDestBlend) : 0);
+                shader_what_[label] = what;
+            }
+        }
+    }
     if ((diag_ || passes_) && !Cur().mark_draws.empty()) Cur().mark_draws.back() += Simple(s, kMBlendEnable) ? 0x10001 : 1;
-    std::array<const DkShader*, 2> shaders{sh.vs, sh.ps};
+    std::array<const DkShader*, 3> shaders{sh.vs, sh.ps, sh.gs ? quad_gs_ : nullptr};
     if (Changed(shader_cache_, shaders))
-        dkCmdBufBindShaders(cmd_, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders.data(), 2);
+        dkCmdBufBindShaders(cmd_, DkStageFlag_GraphicsMask, shaders.data(), sh.gs ? 3 : 2);
 
     uint32_t gw, gh;
     SurfaceSize(bound_rt_ ? s.rt : s.zs, gw, gh);
@@ -2822,6 +3091,12 @@ void DekoBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, ui
     // D3DCLEAR_TARGET_R/G/B/A (0x10 to 0x80): only the channels asked for, as the console clears
     const uint32_t mask = (flags & 0x10 ? DkColorMask_R : 0) | (flags & 0x20 ? DkColorMask_G : 0) |
                           (flags & 0x40 ? DkColorMask_B : 0) | (flags & 0x80 ? DkColorMask_A : 0);
+    // a whole clear (the async shaders' Fresh): one rect over the target's drawn part, its RGB or its depth
+    if (rs.size() == 1 && rs[0].x == 0 && rs[0].y == 0 && rs[0].width == uint32_t(W) && rs[0].height == uint32_t(H)) {
+        constexpr uint32_t kRgb = DkColorMask_R | DkColorMask_G | DkColorMask_B;
+        if (rt && (mask & kRgb) == kRgb) ClearedWhole(*rt);
+        if (ds && (flags & kClearZ)) ClearedWhole(*ds);
+    }
     for (const DkScissor& sc : rs) {
         dkCmdBufSetScissors(cmd_, 0, &sc, 1);
         if (rt) dkCmdBufClearColor(cmd_, 0, mask, col);
@@ -3084,15 +3359,16 @@ void DekoBackend::Present(const Surface& front) {
     if (ramp_dirty_) {
         ramp_dirty_ = false;
         uint8_t px[256 * 4];
-        bool identity = true;
-        for (int i = 0; i < 256; i++) {
+        for (int i = 0; i < 256; i++)
             px[i * 4] = ramp_[512 + i], px[i * 4 + 1] = ramp_[256 + i], px[i * 4 + 2] = ramp_[i], px[i * 4 + 3] = 255;
-            identity &= ramp_[i] == i && ramp_[256 + i] == i && ramp_[512 + i] == i;
-        }
-        gamma_ = !identity;
-        if (gamma_) UploadPixels(lut_, 0, 0, px, sizeof(px), 256, 1, 1, sizeof(px), 1);
+        UploadPixels(lut_, 0, 0, px, sizeof(px), 256, 1, 1, sizeof(px), 1);
     }
 
+    // the frame's scene to the GPU before the display image: the queue's wait for the image (it is released when the
+    // display is done with it) then holds back only the present pass, not the whole frame. The mark before keeps that
+    // wait out of the last pass's time
+    Mark(5);
+    Submit(false);
     int slot_img = -1;
     DkFence acquire{};
     dkSwapchainAcquireImage(swap_, &slot_img, &acquire);
@@ -3113,7 +3389,9 @@ void DekoBackend::Present(const Surface& front) {
     if (!t || uint32_t(vw) < disp_w_ || uint32_t(vh) < disp_h_) dkCmdBufClearColorFloat(cmd_, 0, DkColorMask_RGBA, 0, 0, 0, 1);
     if (t) {
         uint32_t x = uint32_t((disp_w_ - vw) / 2), y = uint32_t((disp_h_ - vh) / 2);
-        if (gamma_ && present_vs_ && present_ps_) {
+        // a 3D pass (the ramp's lookup on the way): after the scene with a fragment barrier at most, where the 2D
+        // engine's blit took a full one
+        if (present_vs_ && present_ps_) {
             PresentPass(*t, x, y, uint32_t(vw), uint32_t(vh));
         } else {
             // the 2D engine reads the picture after the 3D engine finished it and cleared the bars
@@ -3184,6 +3462,7 @@ void DekoBackend::Present(const Surface& front) {
     perf_.present += Ms(t0);
     dump_now_ = false;
     LogPerf();
+    if (shaders_.Async()) LogAsyncShaders();
     draws_mark_ = perf_.draws;
     BeginFrame();
     ApplyMenu();
@@ -3215,7 +3494,7 @@ void DekoBackend::PresentPass(Target& t, uint32_t x, uint32_t y, uint32_t w, uin
     Hazard(t.img, Access::Sample);
     Hazard(lut_, Access::Sample);
     const DkShader* shaders[2] = {present_vs_, present_ps_};
-    dkCmdBufBindShaders(cmd_, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+    dkCmdBufBindShaders(cmd_, DkStageFlag_GraphicsMask, shaders, 2);
     DkSampler lin;
     dkSamplerDefaults(&lin);
     lin.minFilter = lin.magFilter = DkFilter_Linear;
@@ -3274,7 +3553,7 @@ void DekoBackend::ReleaseOldTextures() {
 }
 
 // every 15 frames toward the GPU time to hold: the time goes with the pixels, the square of dyn_; at most 0.05 a step,
-// between 0.75 (540p of 720p) and 1, inside 85% to 100% of the target left alone
+// between the floor (dyn_min_, 0.75: 540p of 720p) and 1, inside 85% to 100% of the target left alone
 void DekoBackend::DynamicResolution(double gpu_ms) {
     if (dyn_target_ <= 0) return;
     dyn_ms_ += gpu_ms;
@@ -3285,7 +3564,7 @@ void DekoBackend::DynamicResolution(double gpu_ms) {
     if (avg <= dyn_target_ && avg >= dyn_target_ * 0.85) return;
     float want = dyn_ * float(std::sqrt(dyn_target_ * 0.93 / avg));
     want = std::clamp(want, dyn_ - 0.05f, dyn_ + 0.05f);
-    want = std::clamp(std::round(want * 64.0f) / 64.0f, 0.75f, 1.0f);
+    want = std::clamp(std::round(want * 64.0f) / 64.0f, dyn_min_, 1.0f);
     if (want != dyn_) LOG_FIRST(64, "deko3d: dynamic resolution %.3f (gpu %.2f ms)", want, avg);
     dyn_ = want;
 }
@@ -3349,20 +3628,30 @@ void DekoBackend::ApplyMenu() {
                 rcp_salt_ = v ? 0x5C1A3F0000000000ull : 0;
                 break;
             case dbgmenu::kDynRes:
-                if (v == 0) dyn_target_ = 15.0f, dyn_ms_ = 0, dyn_frames_ = 0;
+                if (v == 0) dyn_target_ = dyn_target_env_, dyn_ms_ = 0, dyn_frames_ = 0;
                 else dyn_target_ = 0, dyn_ = v == 1 ? 1.0f : 0.75f;
                 break;
             case dbgmenu::kLightBarriers: {
                 // the feedback copies are made again: mode 2 draws them, so they need the render usage
-                bool fb = (light_barriers_ >= 2) != (v >= 2);
+                bool was = FbDrawn();
                 light_barriers_ = v;
-                if (fb)
+                if (was != FbDrawn())
+                    for (auto& [key, t] : targets_)
+                        if (t.fb) FreeImage(*t.fb), t.fb.reset();
+                Barrier();
+                break;
+            }
+            case dbgmenu::kFbDraw: {
+                bool was = FbDrawn();
+                fb_draw_ = v != 0;
+                if (was != FbDrawn())
                     for (auto& [key, t] : targets_)
                         if (t.fb) FreeImage(*t.fb), t.fb.reset();
                 Barrier();
                 break;
             }
             case dbgmenu::kGlowTaps: glow_taps_ = uint32_t(v); break;
+            case dbgmenu::kGlowFast: glow_fast_ = v; break;
             case dbgmenu::kAniso: aniso_ = uint32_t(v); break;
             case dbgmenu::kAlphaGuard: alpha_guard_ = v != 0; break;
             case dbgmenu::kSkipAlphaOnly: skip_alpha_only_ = v != 0; break;
@@ -3420,7 +3709,7 @@ void DekoBackend::DrawMenu() {
     ++draw_epoch_;
     Hazard(menu_img_, Access::Sample);
     const DkShader* shaders[2] = {present_vs_, menu_ps_};
-    dkCmdBufBindShaders(cmd_, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+    dkCmdBufBindShaders(cmd_, DkStageFlag_GraphicsMask, shaders, 2);
     DkSampler point;
     dkSamplerDefaults(&point);
     point.wrapMode[0] = point.wrapMode[1] = point.wrapMode[2] = DkWrapMode_ClampToEdge;
@@ -3472,6 +3761,7 @@ void DekoBackend::Mark(uint64_t label) {
     dkCmdBufReportCounter(cmd_, DkCounter_Timestamp, reports_mem_.gpu + MarkSlot(uint32_t(slot.marks.size())) * 16);
     slot.marks.push_back(label);
     slot.mark_draws.push_back(0);
+    if (!(label & kShaderMark)) shader_marked_ = 0;
 }
 
 
@@ -3572,6 +3862,27 @@ void DekoBackend::LogCensus(double n) {
     census_ = Census{};
 }
 
+// the async compiles: each second with CT_PERF_DIAG, the draws skipped and kept and the shaders pending; the worker's
+// and the render thread's compiles every two seconds with the perf lines (without the diagnostics too)
+void DekoBackend::LogAsyncShaders() {
+    if (!passes_ || Ms(async_t_) < 1000.0) return;
+    async_t_ = Clock::now();
+    const AsyncDraws& d = async_;
+    const uint32_t pending = shaders_.Pending();
+    if (d.skipped || d.dependent || d.kept || pending) {
+        char by[192] = "";
+        size_t o = 0;
+        for (int i = 0; i < 6 && o < sizeof(by) - 32; i++)
+            if (d.kept_by[i]) o += std::snprintf(by + o, sizeof(by) - o, "%s%s %llu", o ? ", " : " (", kKeepReasons[i], (unsigned long long)d.kept_by[i]);
+        if (o) std::snprintf(by + o, sizeof(by) - o, ")");
+        LOGI("deko3d: async shaders: %llu draws skipped compiling, %llu after a skipped base pass | %llu kept, compiled blocking %.0f ms%s | "
+             "%u shaders pending (vertex %zu, pixel %zu)",
+             (unsigned long long)d.skipped, (unsigned long long)d.dependent, (unsigned long long)d.kept, d.sync_ms, by, pending,
+             vpending_.size(), ppending_.size());
+    }
+    async_ = AsyncDraws{};
+}
+
 void DekoBackend::LogPerf() {
     double el = Ms(perf_t_);
     if (el < 2000.0) return;
@@ -3589,6 +3900,14 @@ void DekoBackend::LogPerf() {
              perf_.texups / n, perf_.texup / n, perf_.upload / n / 1048576.0, perf_.barriers / n, (unsigned long long)perf_.compiles,
              perf_.compile, targets_.size(), textures_.size());
         if (light_barriers_) LOGI("deko3d: %.1f light barriers per frame", perf_.light_barriers / n);
+    }
+    {
+        ShaderCache::Stats w = shaders_.TakeStats();
+        if (w.worker || w.sync || w.waits || w.failed)
+            LOGI("deko3d: shader compiles: worker %u in %.0f ms | render thread %u blocking in %.0f ms, %u waits for the worker %.0f ms | "
+                 "%u failed, %u pending%s",
+                 w.worker, w.worker_ms, w.sync, w.sync_ms, w.waits, w.wait_ms, w.failed, shaders_.Pending(),
+                 w.heap_peak ? (" | heap held by a compile up to " + std::to_string(w.heap_peak >> 10) + " KB").c_str() : "");
     }
     // frame times (present to present) as percentiles, the GPU's time per frame, and with the render thread the
     // title's capture and wait per frame
@@ -3656,11 +3975,26 @@ void DekoBackend::LogPerf() {
             if (l == 1) o += std::snprintf(line + o, sizeof(line) - o, " present %.2f", passes[i].first);
             else if (l == 2) o += std::snprintf(line + o, sizeof(line) - o, " feedback-copy %.2f", passes[i].first);
             else if (l == 3) o += std::snprintf(line + o, sizeof(line) - o, " fullscreen-draw %.2f", passes[i].first);
+            else if (l == 5) o += std::snprintf(line + o, sizeof(line) - o, " display-wait %.2f", passes[i].first);
             else
                 o += std::snprintf(line + o, sizeof(line) - o, " %ux%u%s%s%s %.2f", uint32_t(l >> 32), uint32_t(l >> 16) & 0xFFFF,
                                    l & 4 ? "*" : "", l & 2 ? "+z" : "", l & 8 ? "(z only)" : "", passes[i].first);
         }
         LOGI("deko3d: gpu ms per frame by target (* scaled):%s", line);
+    }
+    if (shader_frames_) {
+        // the timed frames' costliest pixel shaders, ms per frame, then forgotten
+        std::vector<std::pair<double, uint64_t>> top;
+        double all = 0;
+        for (auto& [label, t] : shader_ms_) top.push_back({t.ms / shader_frames_, label}), all += t.ms / shader_frames_;
+        std::sort(top.rbegin(), top.rend());
+        LOGI("deko3d: gpu ms per frame by pixel shader, %u frames, %.2f ms in %zu shaders:", shader_frames_, all, top.size());
+        for (size_t i = 0; i < top.size() && i < 12; i++)
+            LOGI("deko3d:   %.2f ms %u draws %016llX %s", top[i].first, shader_ms_[top[i].second].draws / shader_frames_,
+                 (unsigned long long)top[i].second, shader_what_[top[i].second].c_str());
+        shader_ms_.clear();
+        shader_frames_ = 0;
+        if (shader_what_.size() > 4096) shader_what_.clear();
     }
     pass_ms_.clear();
     if (diag_) LogCensus(n);

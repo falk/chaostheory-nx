@@ -16,7 +16,9 @@ enum Item : int {
     kRcpClamp,       // CT_RCP_CLAMP
     kDynRes,         // 0 dynamic, 1 fixed 1.0, 2 fixed 0.75 (CT_DYN_RES)
     kLightBarriers,  // CT_LIGHT_BARRIERS 0, 1, 2
+    kFbDraw,         // CT_FB_DRAW: 1 feedback copies drawn by the 3D engine (default), 0 blitted by the 2D engine
     kGlowTaps,       // CT_GLOW_TAPS 0 (all) .. 8
+    kGlowFast,       // CT_GLOW_FAST 0 (looped taps), 1 (written out), 2 (and shared between stages sampling one point)
     kAniso,          // CT_ANISO 1 .. 16
     kAlphaGuard,     // CT_ALPHA_GUARD
     kSkipAlphaOnly,  // draws writing alpha alone (colour write mask 0x01000000) skipped
@@ -52,7 +54,7 @@ struct Readout {
     uint32_t draws;
 };
 // the menu as RGBA8 pixels, w x h (kWidth x kHeight), a translucent panel with the text
-constexpr int kCols = 66, kRows = 27, kLine = 10;
+constexpr int kCols = 66, kRows = 28, kLine = 10;
 constexpr int kWidth = kCols * 8 + 8, kHeight = kRows * kLine + 6;
 void Rasterize(uint8_t* rgba, const Readout& r);
 

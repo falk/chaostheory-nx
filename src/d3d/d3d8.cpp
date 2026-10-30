@@ -1,8 +1,17 @@
 // Direct3D 8 (XDK 5849) entry points the title calls, implemented on the host renderer.
 // Resource creation, locking and the XG helpers stay recompiled: they only manage memory.
+#ifdef __SWITCH__
+#include <arm_neon.h>
+extern "C" {
+#include <switch/kernel/mutex.h>  // libnx's Mutex (DeviceLock)
+}
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <thread>
 #include <unordered_map>
@@ -17,6 +26,7 @@
 #include "d3d/gpu_frame.h"
 #include "d3d/occlusion.h"
 #include "d3d/resource_refs.h"
+#include "d3d/same_bytes.h"
 #include "gpu/backend.h"
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
@@ -117,14 +127,86 @@ constexpr uint32_t kPsConstants = 16;
 
 gpu::State g_state;
 std::unique_ptr<gpu::Backend> g_backend;
-std::recursive_mutex g_lock;
+
+// The device's lock, which every entry point takes. In a mission one thread makes every call, a few thousand a frame,
+// and std::recursive_mutex's round trip (pthread, newlib's recursive lock, rmutex, mutex: two exclusive pairs and four
+// calls) cost 0.3 to 0.45 ms a frame. Here a re-entry is a compare and an add, and the outermost lock and unlock are
+// one libnx mutexLock and mutexUnlock: an exclusive pair each, svcArbitrateLock only when another thread holds it, so
+// a waiter lends the holder its priority as the kernel mutex always did. The owner word equals a thread's own tag only
+// while that thread holds the mutex, so a relaxed read of it decides re-entry; the count is the holder's alone.
+#ifdef __SWITCH__
+class DeviceLock {
+public:
+    void lock() {
+        uintptr_t me = Self();
+        if (owner_.load(std::memory_order_relaxed) == me) {
+            ++depth_;
+            return;
+        }
+        mutexLock(&m_);
+        owner_.store(me, std::memory_order_relaxed);
+        depth_ = 1;
+    }
+    void unlock() {
+        if (--depth_) return;
+        owner_.store(0, std::memory_order_relaxed);
+        mutexUnlock(&m_);
+    }
+
+private:
+    // each Horizon thread has its own TLS block: its address names the thread without a call
+    static uintptr_t Self() {
+        uintptr_t tls;
+        __asm__("mrs %x0, tpidrro_el0" : "=r"(tls));
+        return tls;
+    }
+    Mutex m_ = 0;
+    std::atomic<uintptr_t> owner_{0};
+    uint32_t depth_ = 0;
+};
+#else
+using DeviceLock = std::recursive_mutex;
+#endif
+DeviceLock g_lock;
 
 // a field of g_state written, for the render thread (const_dirty.h)
 template <typename T>
 void Mark(const T& field) { gpu::MarkField(g_state, field); }
 
-std::unordered_map<uint32_t, std::shared_ptr<gpu::VertexShader>> g_vs;
-std::unordered_map<uint32_t, std::shared_ptr<gpu::PixelShader>> g_ps;
+// The shaders by handle, and in front of each map the last ones its Set call found: the map's hash (a division) and
+// bucket walk were a third of SetPixelShader, hundreds of selects a frame. The maps' elements stay put until erased;
+// the Delete calls empty the caches.
+template <typename T>
+struct ShaderMap {
+    std::unordered_map<uint32_t, std::shared_ptr<T>> map;
+    struct Recent {
+        uint32_t handle = 0;
+        const std::shared_ptr<T>* shader = nullptr;
+    };
+    std::array<Recent, 64> recent{};
+    const std::shared_ptr<T>* Find(uint32_t h) {
+        Recent& r = recent[(h >> 4) & 63];
+        if (r.handle == h && r.shader) return r.shader;
+        auto it = map.find(h);
+        if (it == map.end()) return nullptr;
+        r = {h, &it->second};
+        return r.shader;
+    }
+};
+ShaderMap<gpu::VertexShader> g_vs;
+ShaderMap<gpu::PixelShader> g_ps;
+
+// The bound shader is replaced only by another one: a select of the bound one changes no reference count (emptied and
+// set again, as before, it took two atomics on a count the render thread changes too). Chaos Theory's missions select
+// another shader at most once a draw; the render thread's side of this (render_thread.cpp) is the larger part.
+template <typename T>
+void Bind(std::shared_ptr<T>& to, const std::shared_ptr<T>* from) {
+    if (!from) {
+        to.reset();
+    } else if (to != *from) {
+        to = *from;
+    }
+}
 std::array<uint32_t, 3> g_buffers{};  // front, back surfaces
 uint32_t g_buffer_count = 2;
 uint32_t g_depth = 0;
@@ -180,7 +262,7 @@ void Walk(uint32_t end);
 void FlushImmediate() {
     // nothing pushed since the last walk: Walk would only store the same end, skip the lock
     if (Dev(kDevPush) == g_walk.load(std::memory_order_relaxed)) return;
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     Walk(Dev(kDevPush));
 }
 
@@ -225,7 +307,7 @@ uint32_t NewSurface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t bpp) {
 
 // n bytes of g_state from guest memory, marked when they differ
 void SyncBytes(void* to, const void* from, size_t n) {
-    if (!std::memcmp(to, from, n)) return;
+    if (SameBytes(to, from, n)) return;
     std::memcpy(to, from, n);
     gpu::MarkState(g_state, to, n);
 }
@@ -344,18 +426,17 @@ void ApplyDefaultStates(X86Context& ctx) {
 }  // namespace
 
 gpu::State& State() { return g_state; }
-std::recursive_mutex& Lock() { return g_lock; }
 
 // draws grow about the viewport's centre, depth stays
 void ViewScale(float xy) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     g_view_scale = xy;
     UpdateViewportConstants();
 }
 
 // draws keep what lies nearer than the plane at this view depth (0 off), in order, in front of what lies past it
 void NearDepth(float plane) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     g_near_depth = plane;
     UpdateViewportConstants();
 }
@@ -364,7 +445,7 @@ void NearDepth(float plane) {
 // then p[6]: 1 for GTAO, 0 for SSAO, then the fog already drawn: min(saturate(p[8] * view z + p[9]), p[10]),
 // then its colour p[12] to p[14]
 void Occlusion(const float* m, bool gtao) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     bool perspective = m[11] == 1.0f && m[15] == 0.0f;
     if (!g_backend || !perspective || !m[0] || !m[5]) return;
     float mode = gtao ? 1.0f : 0.0f;
@@ -494,7 +575,7 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
                 XDK_KEY(CDevice_FrontBuffer), XDK_KEY(CDevice_SwapCount), XDK_KEY(CDevice_Size),
                 XDK_KEY(DirtyFlags_Texture), XDK_KEY(TextureState_Stage), XDK_KEY(Stream_Size),
                 XDK_KEY(Stream_Stride), XDK_KEY(Stream_Buffer));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     uint32_t pp = a[4];  // D3DPRESENT_PARAMETERS
     PresentParams p = ReadPresentParams(pp);
     LOGI("d3d: CreateDevice %ux%u format %X buffers %u depth %u format %X interval %X flags %X", p.width, p.height,
@@ -567,7 +648,7 @@ void LogBlockOnce(X86Context& ctx, uint32_t data) {
 HLE_STDCALL(D3D_BlockOnResource, 1) {
     uint32_t res = a[0];
     if (res && g_backend) {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        std::lock_guard<DeviceLock> lock(g_lock);
         uint32_t type = R32(res + kResCommon) & kTypeMask;
         if (type == kTypeTexture || type == kTypeSurface) {
             uint32_t data = mem::VirtualFromPhysical(R32(res + kResData));
@@ -591,7 +672,7 @@ X86_FUNC(GUEST(Lock2DSurface)) {
     const hle_args_Lock2DSurface a{ctx};
     uint32_t res = a[0], locked = a[3];
     if ((a[5] & 0x20) && res && g_backend) {  // D3DLOCK_NOOVERWRITE
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        std::lock_guard<DeviceLock> lock(g_lock);
         g_backend->SyncLate(mem::VirtualFromPhysical(R32(res + kResData)));
     }
     GUEST_ORIG(Lock2DSurface)(ctx, base);
@@ -602,14 +683,14 @@ X86_FUNC(GUEST(Lock2DSurface)) {
 }
 HLE_STDCALL(D3DResource_BlockUntilNotBusy, 1) {
     if (a[0] && g_backend) {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        std::lock_guard<DeviceLock> lock(g_lock);
         g_backend->WaitResource(a[0]);
     }
     gpu::MarkDirty(a[0]);
     return 0;
 }
 HLE_STDCALL(D3DResource_IsBusy, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     uint32_t res = a[0];
     if (!res) return 0;
     // set on the device, a surface also through its texture
@@ -619,24 +700,24 @@ HLE_STDCALL(D3DResource_IsBusy, 1) {
 }
 HLE_STDCALL(D3D_BlockOnTime, 2) { return 0; }
 HLE_STDCALL(D3DDevice_BlockOnFence, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     if (g_backend) g_backend->WaitFence(a[0]);
     return 0;
 }
 HLE_STDCALL(D3DDevice_InsertFence, 0) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     return g_backend ? g_backend->Fence() : 0;
 }
 HLE_STDCALL(D3DDevice_IsFencePending, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     return g_backend && g_backend->FencePending(a[0]) ? 1 : 0;
 }
 HLE_STDCALL(D3D_SetFence, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     return g_backend ? g_backend->Fence() : 0;
 }
 HLE_STDCALL(D3D_KickOffAndWaitForIdle, 0) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     if (g_backend) g_backend->Flush();
     return 0;
 }
@@ -644,12 +725,12 @@ HLE_FASTCALL(CDevice_KickOff, 0) { return 0; }
 
 HLE_STDCALL(D3DDevice_MakeSpace, 0) {
     LOG_FIRST(16, "d3d: MakeSpace from %08X, some caller still pushes hardware commands", R32(ctx.esp));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     return ScratchPush();
 }
 HLE_STDCALL(D3D_MakeRequestedSpace, 2) {
     LOG_FIRST(16, "d3d: MakeRequestedSpace from %08X", R32(ctx.esp));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     return ScratchPush();
 }
 
@@ -663,7 +744,7 @@ HLE_STDCALL(D3DDevice_EnableOverlay, 1) { return 0; }
 // the front buffer, read back at the guest size, is kept for the next instance after a quick reboot, which may
 // fade from it at its first frames
 HLE_STDCALL(D3DDevice_PersistDisplay, 0) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     uint32_t front = g_buffers[0];
     uint32_t size = R32(front + kContainerSize);
     uint32_t pitch = ((size >> 24 & 0xFF) + 1) * 64;
@@ -685,7 +766,7 @@ constexpr uint32_t kGammaRampBytes = 3 * 256;  // D3DGAMMARAMP: red, green, blue
 HLE_STDCALL(D3DDevice_SetGammaRamp, 2) {
     uint8_t ramp[kGammaRampBytes];
     std::memcpy(ramp, HostPtr(a[1]), kGammaRampBytes);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     if (g_backend) g_backend->SetGamma(ramp);
     return 0;
 }
@@ -694,7 +775,7 @@ HLE_STDCALL(D3DDevice_SetGammaRamp, 2) {
 
 HLE_STDCALL(D3DDevice_SetRenderTarget, 2) {
     FlushImmediate();
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     uint32_t rt = a[0] ? a[0] : Dev(kDevRenderTarget);
     uint32_t zs = a[1];
     AddRef(ctx, rt);
@@ -793,12 +874,12 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     // anything drawn over it right after
     if (app::HandingOver() && g_presents >= 2) {
         {
-            std::lock_guard<std::recursive_mutex> lock(g_lock);
+            std::lock_guard<DeviceLock> lock(g_lock);
             if (g_backend) g_backend->Flush();
         }
         app::FinishHandover();
     }
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     g_presents++;
     // the kept display is shown until the title presents its own
     kernel::SetSavedDataAddress(0);
@@ -825,7 +906,7 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
 
 HLE_STDCALL(D3DDevice_Clear, 6) {
     FlushImmediate();
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     const uint8_t* rects = a[0] && a[1] ? static_cast<const uint8_t*>(HostPtr(a[1])) : nullptr;
     if (g_backend) g_backend->Clear(g_state, a[0], rects, a[2], a[3], ArgF(a, 4), a[5]);
     return 0;
@@ -833,14 +914,14 @@ HLE_STDCALL(D3DDevice_Clear, 6) {
 
 HLE_STDCALL(D3DDevice_CopyRects, 5) {
     FlushImmediate();
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     if (g_backend) g_backend->Copy(SurfaceOf(a[0]), SurfaceOf(a[3]), a[2], a[1], a[4]);
     return 0;
 }
 
 HLE_STDCALL(D3DDevice_SetViewport, 1) {
     FlushImmediate();
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     uint32_t v = a[0];
     g_state.viewport = {R32(v), R32(v + 4), R32(v + 8), R32(v + 12), GF(v + 16), GF(v + 20)};
     gpu::MarkConstants(g_state, &g_state.viewport, sizeof(g_state.viewport));
@@ -852,7 +933,7 @@ HLE_STDCALL(D3DDevice_SetViewport, 1) {
 
 HLE_STDCALL(D3DDevice_SetScissors, 3) {
     FlushImmediate();
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     g_state.scissor_count = std::min<uint32_t>(a[0], 8);
     for (uint32_t i = 0; i < g_state.scissor_count * 4; i++) g_state.scissors[i] = R32(a[2] + i * 4);
     Mark(g_state.scissor_count);
@@ -862,7 +943,7 @@ HLE_STDCALL(D3DDevice_SetScissors, 3) {
 
 HLE_STDCALL(D3DDevice_SetScreenSpaceOffset, 2) {
     FlushImmediate();
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     g_state.ss_offset_x = ArgF(a, 0);
     g_state.ss_offset_y = ArgF(a, 1);
     Mark(g_state.ss_offset_x);
@@ -1008,7 +1089,7 @@ HLE_WRAP(D3DDevice_SetLight, 2) {
     uint32_t i = a[0];
     uint32_t l = a[1];
     if (i < 8 && l) {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        std::lock_guard<DeviceLock> lock(g_lock);
         std::memcpy(g_state.lights[i].data(), HostPtr(l), 26 * 4);
         Mark(g_state.lights[i]);
     }
@@ -1018,7 +1099,7 @@ HLE_WRAP(D3DDevice_LightEnable, 2) {
     uint32_t i = a[0];
     uint32_t on = a[1];
     if (i < 8) {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        std::lock_guard<DeviceLock> lock(g_lock);
         g_state.light_enable = on ? g_state.light_enable | 1u << i : g_state.light_enable & ~(1u << i);
         Mark(g_state.light_enable);
     }
@@ -1028,7 +1109,7 @@ HLE_WRAP(D3DDevice_LightEnable, 2) {
 
 HLE_STDCALL(D3DDevice_SetTexture, 2) {
     FlushImmediate();
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     uint32_t stage = a[0] & 3;
     uint32_t tex = a[1];
     uint32_t old = Dev(kDevTextures + stage * 4);
@@ -1046,7 +1127,7 @@ HLE_STDCALL(D3DDevice_SetTexture, 2) {
 HLE_STDCALL(D3DDevice_SetPalette, 2) {
     FlushImmediate();
     XDK_REQUIRE("d3d", XDK_KEY(CDevice_Palettes));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     uint32_t stage = a[0] & 3;
     uint32_t pal = a[1];
     uint32_t old = Dev(kDevPalettes + stage * 4);
@@ -1061,7 +1142,7 @@ HLE_STDCALL(D3DDevice_SetPalette, 2) {
 // bound through a header of the stage's own holding the bound texture's fields with the new data and format.
 HLE_FASTCALL(D3DDevice_SwitchTexture, 1) {
     FlushImmediate();
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     static uint32_t headers[4];
     // texture methods from 0x1B00, 0x40 per stage
     uint32_t stage = (((a[0] & 0x1FFC) - 0x1B00) >> 6) & 3;
@@ -1077,7 +1158,7 @@ HLE_FASTCALL(D3DDevice_SwitchTexture, 1) {
 
 HLE_STDCALL(D3DDevice_SetStreamSource, 3) {
     FlushImmediate();
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     uint32_t n = a[0] & 15;
     uint32_t vb = a[1];
     uint32_t stride = a[2];
@@ -1095,7 +1176,7 @@ HLE_STDCALL(D3DDevice_SetStreamSource, 3) {
 HLE_STDCALL(D3DDevice_SetIndices, 2) {
     FlushImmediate();
     XDK_REQUIRE("d3d", XDK_DATA(D3D_IndexData));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     uint32_t ib = a[0];
     uint32_t old = Dev(kDevIndexBuffer);
     bool same = ib == old;
@@ -1116,7 +1197,7 @@ HLE_STDCALL(D3DDevice_SetIndices, 2) {
 // shaders
 
 HLE_STDCALL(D3DDevice_CreateVertexShader, 4) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     uint32_t decl = a[0];
     uint32_t func = a[1];
     uint32_t out = a[2];
@@ -1137,7 +1218,7 @@ HLE_STDCALL(D3DDevice_CreateVertexShader, 4) {
     gpu::ParseDeclaration(*vs);
     uint32_t rec = mem::AllocSystem(16, 16);
     vs->handle = rec | 1;
-    g_vs[vs->handle] = vs;
+    g_vs.map[vs->handle] = vs;
     W32(out, vs->handle);
     LOG_FIRST(64, "d3d: vertex shader %08X, %zu decl tokens, %zu instructions, type %X", vs->handle, vs->decl.size(),
               vs->program.size() / 4, vs->program_type);
@@ -1145,28 +1226,28 @@ HLE_STDCALL(D3DDevice_CreateVertexShader, 4) {
 }
 
 HLE_STDCALL(D3DDevice_DeleteVertexShader, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
-    auto it = g_vs.find(a[0]);
-    if (it != g_vs.end()) {
+    std::lock_guard<DeviceLock> lock(g_lock);
+    auto it = g_vs.map.find(a[0]);
+    if (it != g_vs.map.end()) {
         mem::FreeSystem(a[0] & ~1u);
-        g_vs.erase(it);
+        g_vs.map.erase(it);
+        g_vs.recent.fill({});
     }
     return 0;
 }
 
 HLE_STDCALL(D3DDevice_SetVertexShader, 1) {
     FlushImmediate();
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     uint32_t h = a[0];
     g_state.vs_handle = h;
     Mark(g_state.vs_handle);
-    g_state.vs = nullptr;
+    const std::shared_ptr<gpu::VertexShader>* vs = h & 1 ? g_vs.Find(h) : nullptr;
+    Bind(g_state.vs, vs);
     if (h & 1) {
-        auto it = g_vs.find(h);
-        if (it != g_vs.end()) {
-            g_state.vs = it->second;
+        if (vs) {
             // constants declared with the shader load when it is selected
-            for (auto& [reg, v] : it->second->constants) {
+            for (auto& [reg, v] : (*vs)->constants) {
                 if (reg < kVsConstants) {
                     g_state.vsc[reg] = v;
                     gpu::MarkConstants(g_state, &g_state.vsc[reg], sizeof(v));
@@ -1234,57 +1315,69 @@ HLE_STDCALL(D3DDevice_SelectVertexShader, 2) {
 }
 HLE_STDCALL(D3DDevice_SetShaderConstantMode, 1) {
     FlushImmediate();
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     g_own_constants = a[0] & 0x10;
     UpdateViewportConstants();
     return 0;
 }
 
 HLE_STDCALL(D3DDevice_CreatePixelShader, 2) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     auto ps = std::make_shared<gpu::PixelShader>();
     std::memcpy(ps->def, HostPtr(a[0]), sizeof(ps->def));
     uint32_t rec = mem::AllocSystem(16, 16);
     ps->handle = rec;
-    g_ps[rec] = ps;
+    g_ps.map[rec] = ps;
     W32(a[1], rec);
     return 0;
 }
 
 HLE_STDCALL(D3DDevice_DeletePixelShader, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
-    if (g_ps.erase(a[0])) mem::FreeSystem(a[0]);
+    std::lock_guard<DeviceLock> lock(g_lock);
+    if (g_ps.map.erase(a[0])) {
+        mem::FreeSystem(a[0]);
+        g_ps.recent.fill({});
+    }
     return 0;
 }
 
 HLE_STDCALL(D3DDevice_SetPixelShader, 1) {
     FlushImmediate();
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
-    g_state.ps = nullptr;
-    if (!a[0]) return 0;
-    auto it = g_ps.find(a[0]);
-    if (it != g_ps.end()) {
-        g_state.ps = it->second;
+    std::lock_guard<DeviceLock> lock(g_lock);
+    if (!a[0]) {
+        Bind<gpu::PixelShader>(g_state.ps, nullptr);
+        return 0;
+    }
+    if (const std::shared_ptr<gpu::PixelShader>* found = g_ps.Find(a[0])) {
+        Bind(g_state.ps, found);
     } else if (XDK_PixelShader_Definition != xdk::kUnknown) {
         // made by library code the title inlined: the object points at its definition, handles are reused
         static std::unordered_map<uint32_t, std::shared_ptr<gpu::PixelShader>> made;
         const void* def = HostPtr(R32(a[0] + XDK_PixelShader_Definition));
         auto& ps = made[a[0]];
-        if (!ps || std::memcmp(ps->def, def, sizeof(ps->def))) {
+        if (!ps || !SameBytes(ps->def, def, sizeof(ps->def))) {
             ps = std::make_shared<gpu::PixelShader>();
             ps->handle = a[0];
             std::memcpy(ps->def, def, sizeof(ps->def));
         }
-        g_state.ps = ps;
+        Bind(g_state.ps, &ps);
     } else {
+        Bind<gpu::PixelShader>(g_state.ps, nullptr);
         LOG_FIRST(8, "d3d: SetPixelShader with unknown handle %08X", a[0]);
         return 0;
     }
-    // the definition loads the combiner state like the XDK pushes it
+    // The definition loads the combiner state like the XDK pushes it. Its 57 values lie in the same pieces of State on
+    // every call: those are marked together after (an atomic per value, hundreds of calls a frame, was most of this
+    // call's time), all of them, so a write that went by without a mark is sent again at the next select
     const uint32_t* d = g_state.ps->def;
+    static uint64_t pieces[gpu::kStateWords] = {};
+    static bool have_pieces = false;
     auto put = [&](uint32_t method, uint32_t v) {
-        g_state.simple[method >> 2] = v;
-        Mark(g_state.simple[method >> 2]);
+        uint32_t& to = g_state.simple[method >> 2];
+        to = v;
+        if (have_pieces) return;
+        size_t piece = size_t(reinterpret_cast<const uint8_t*>(&to) - reinterpret_cast<const uint8_t*>(&g_state)) / gpu::kStatePiece;
+        pieces[piece / 64] |= 1ull << (piece % 64);
     };
     for (int i = 0; i < 8; i++) {
         put(gpu::kMPsAlphaInputs + i * 4, d[0 + i]);
@@ -1302,20 +1395,22 @@ HLE_STDCALL(D3DDevice_SetPixelShader, 1) {
     put(gpu::kMPsCombinerCount, d[53]);
     put(gpu::kMPsDotMapping, d[55]);
     put(gpu::kMPsInputTexture, d[56]);
+    have_pieces = true;
+    for (size_t w = 0; w < gpu::kStateWords; w++)
+        if (pieces[w]) gpu::SetBits(gpu::g_state_dirty[w], pieces[w]);
     SetComplex(gpu::kRsPsTextureModes, d[54]);
     return 0;
 }
 
 HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3) {
     FlushImmediate();
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     uint32_t reg = a[0];
     uint32_t src = a[1];
     uint32_t n = a[2];
-    for (uint32_t i = 0; i < n && reg + i < kPsConstants; i++) {
-        std::memcpy(g_state.psc[reg + i].data(), HostPtr(src + i * 16), 16);
-        gpu::MarkConstants(g_state, &g_state.psc[reg + i], 16);
-    }
+    uint32_t i = 0;
+    for (; i < n && reg + i < kPsConstants; i++) std::memcpy(g_state.psc[reg + i].data(), HostPtr(src + i * 16), 16);
+    if (i) gpu::MarkConstants(g_state, &g_state.psc[reg], i * 16);  // one atomic for the registers written
     gpu::ApplyPixelConstants(g_state, reg, n);
     Mark(g_state.simple[gpu::kMPsFinalConstant0 >> 2]);
     Mark(g_state.simple[gpu::kMPsFinalConstant1 >> 2]);
@@ -1327,7 +1422,7 @@ HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3) {
 // drawing
 
 HLE_STDCALL(D3DDevice_DrawVertices, 3) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     Walk(Dev(kDevPush));  // a visibility test begun since the last draw counts this one
     SyncDeferred();
     LatchFog();
@@ -1336,7 +1431,7 @@ HLE_STDCALL(D3DDevice_DrawVertices, 3) {
 }
 
 HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     Walk(Dev(kDevPush));
     SyncDeferred();
     LatchFog();
@@ -1553,7 +1648,7 @@ void Walk(uint32_t end) {
 }  // namespace d3d
 
 HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     Walk(Dev(kDevPush));
     DrawUp(a[0], a[1], HostPtr(a[2]), a[3]);
     return 0;
@@ -1572,13 +1667,13 @@ static void DrawPushedPrimitive(uint32_t prim, const std::vector<uint32_t>& vert
 // BeginPush(dwords) hands out room for raw hardware commands, EndPush(end) runs what the title wrote there:
 // a primitive between two begin/end writes with its vertices inline, any other method as a simple state.
 HLE_STDCALL(D3DDevice_BeginPush, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     g_push_begin = ScratchPush(a[0] * 4);
     return g_push_begin;
 }
 
 HLE_STDCALL(D3DDevice_EndPush, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     static std::vector<uint32_t> vertices;
     uint32_t prim = 0;
     uint32_t end = a[0];
@@ -1627,7 +1722,7 @@ HLE_STDCALL(D3DDevice_Begin, 1) {
 // the library's End pushes the end of the primitive, here it is drawn
 HLE_STDCALL(D3DDevice_End, 0) {
     XDK_REQUIRE("d3d", XDK_KEY(CDevice_Flags));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     Walk(Dev(kDevPush));
     EndPrimitive();
     SetDev(XDK_CDevice_Flags, Dev(XDK_CDevice_Flags) & ~0x1800u);
@@ -1636,6 +1731,6 @@ HLE_STDCALL(D3DDevice_End, 0) {
 
 // [[hook]] behind an End the title inlined
 void EndImmediate(X86Context&, uint8_t*) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<DeviceLock> lock(g_lock);
     Walk(Dev(kDevPush));
 }
