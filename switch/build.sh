@@ -2,14 +2,14 @@
 # build.sh: one image's NRO, the game drawn with deko3d (switch/deko3d), the Switch build to play
 #   -i image: sc3 (sc3.xbe -> chaostheory.nro, the default: the game is single player only) or game (default.xbe ->
 #      default.nro, the boot logos and versus, not part of it); generated/<image>
-#   -s SDK folder (default ../XboxXBE-Recomp)   -g generated code (default generated/<image>)   -o out folder (default out/switch-deko)
+#   -s SDK folder (default sdk, then ../XboxXBE-Recomp)   -g generated code (default generated/<image>)   -o out folder (default out/switch-deko)
 #   PROF=0: without the console profiler (in by default, idle unless CT_PROF=1 is passed)
 #   RENDER_THREAD=1: the renderer on a thread of its own (src/d3d/render_thread.cpp), else on the title's D3D thread
 # Generated code with clang, host code with devkitA64's GCC, linked by devkitA64 with libnx, deko3d and UAM
 # (build-uam.sh first).
 set -e
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-SDK=$REPO/../XboxXBE-Recomp; OUT=$REPO/out/switch-deko; IMAGE=sc3; GEN=
+SDK=$REPO/sdk; [ -d "$SDK" ] || SDK=$REPO/../XboxXBE-Recomp; OUT=$REPO/out/switch-deko; IMAGE=sc3; GEN=
 while getopts i:s:g:o: opt; do
     case $opt in i) IMAGE=$OPTARG ;; s) SDK=$OPTARG ;; g) GEN=$OPTARG ;; o) OUT=$OPTARG ;; *) sed -n 2,7p "$0"; exit 2 ;; esac
 done

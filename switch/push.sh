@@ -13,7 +13,7 @@ SWITCH_IP=${SWITCH_IP:-$(cat "$REPO/out/switch-ip" 2>/dev/null)}
 [ -n "$SWITCH_IP" ] || { echo "SWITCH_IP not set (or put the address in out/switch-ip)"; exit 2; }
 NXLINK=${NXLINK:-$(command -v nxlink || echo /opt/devkitpro/tools/bin/nxlink)}
 mkdir -p "$REPO/out/nxlink"
-exec flock "$HOME/black-agents/console.lock" bash -c '
+exec flock "$HOME/Experiments/black-agents/console.lock" bash -c '
     "$0" -a "$1" -p chaostheory/chaostheory.nro -s "$2/out/switch-deko/chaostheory.nro" "${@:4}" > "$3" 2>&1
     echo "=== relaunched instances" >> "$3"
     timeout 5400 nc -lk 28771 >> "$3" 2>&1

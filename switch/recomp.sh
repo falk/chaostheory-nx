@@ -2,10 +2,10 @@
 # recomp.sh: generated/<image>, the C++ of each image with a config (switch/symbols.sh): config/game.toml (default.xbe)
 # -> generated/game, config/sc3.toml (sc3.xbe) -> generated/sc3; run once, and again when the SDK's recompiler or a
 # config changes. Builds xbe_recomp for this machine in out/switch/tools (also the
-# toml++ headers the Switch builds use).   -s SDK folder (default ../XboxXBE-Recomp)
+# toml++ headers the Switch builds use).   -s SDK folder (default sdk, then ../XboxXBE-Recomp)
 set -e
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-SDK=$REPO/../XboxXBE-Recomp
+SDK=$REPO/sdk; [ -d "$SDK" ] || SDK=$REPO/../XboxXBE-Recomp
 while getopts s: opt; do
     case $opt in s) SDK=$OPTARG ;; *) sed -n 2,5p "$0"; exit 2 ;; esac
 done

@@ -16,7 +16,7 @@ IMAGE=chaostheory; MAX=4; SECS=240; OUT=$REPO/out/ryubing; KEEP=0
 while getopts i:n:t:o:k opt; do
     case $opt in i) IMAGE=$OPTARG ;; n) MAX=$OPTARG ;; t) SECS=$OPTARG ;; o) OUT=$OPTARG ;; k) KEEP=1 ;; *) sed -n 2,12p "$0"; exit 2 ;; esac
 done
-UNTIL=${RYUBING_UNTIL:-$HOME/kisak-switch-v2/scripts/platform/switch/run-ryubing-until.sh}
+UNTIL=${RYUBING_UNTIL:-$HOME/Projects/kisak-switch-v2/scripts/platform/switch/run-ryubing-until.sh}
 SD=${RYUJINX_CONFIG_DIR:-$HOME/.config/Ryujinx}/sdcard/switch/chaostheory
 [ -x "$UNTIL" ] || { echo "no $UNTIL: set RYUBING_UNTIL"; exit 1; }
 [ -d "$SD/game" ] || { echo "no $SD/game: put the disc's files there"; exit 1; }
