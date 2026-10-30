@@ -49,6 +49,9 @@ inline f4 Lane0(f4 v, float f) {                      // addss, mulss, divss: la
 inline bool Jnb(float a, float b) { return a >= b; }
 inline bool Jnbe(float a, float b) { return a > b; }
 
+// the first of n 32-bit slots at p equal to v, else n (src/game/hot_tarray.cpp, NEON)
+int32_t Find32(const uint8_t* p, int32_t n, uint32_t v);
+
 }  // namespace hot
 
 #ifdef CT_VERIFY_HOT

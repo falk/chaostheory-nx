@@ -13,17 +13,29 @@ uint16_t Fold(uint16_t c) {
 }
 
 bool Match(const uint16_t* p, const uint16_t* s) {
-    for (;; p++, s++) {
-        uint16_t c = *p;
-        if (c == '*') {
-            for (;; s++) {
-                if (Match(p + 1, s)) return true;
-                if (!*s) return false;
-            }
+    // Retry only the suffix after the latest star. Earlier stars already matched
+    // their prefixes; recursively retrying all of them makes failed matches
+    // exponential. No recursion or allocations, including a long run of stars.
+    const uint16_t* after_star = nullptr;
+    const uint16_t* retry = nullptr;
+    while (*s) {
+        if (*p == '*') {
+            do { ++p; } while (*p == '*');
+            if (!*p) return true;
+            after_star = p;
+            retry = s;
+        } else if (Fold(*s) == Fold(*p)) {
+            ++p;
+            ++s;
+        } else if (after_star) {
+            p = after_star;
+            s = ++retry;
+        } else {
+            return false;
         }
-        if (Fold(*s) != Fold(c)) return false;
-        if (!c) return true;
     }
+    while (*p == '*') ++p;
+    return !*p;
 }
 
 }  // namespace

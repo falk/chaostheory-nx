@@ -202,7 +202,14 @@ void Walk(X86Context& ctx, uint8_t* base, Regs& r) {
     uint32_t index = X86_MEM32(E + 0xC);
     for (;;) {
         HOT_PATH(g_paths, 2);
-        const uint32_t node = index * 0x70u + X86_MEM32(X86_MEM32(E + 8) + 0x58);
+        const uint32_t nodes = X86_MEM32(X86_MEM32(E + 8) + 0x58), node = index * 0x70u + nodes;
+        // the walk waits on each node's cache miss: the back and front nodes asked for while this one's plane is
+        // worked out (a prefetch only, the guest sees nothing of it)
+        for (uint32_t side = 0x28; side <= 0x2C; side += 4)
+            if (const uint32_t child = X86_MEM32(node + side); child != 0xFFFFFFFFu) {
+                __builtin_prefetch(X86_PTR(uint8_t, child * 0x70u + nodes));
+                __builtin_prefetch(X86_PTR(uint8_t, child * 0x70u + nodes + 0x50));
+            }
         r.ebx = node;
         X86_MEM32(E - 0x2C) = E + 0x1C;
         X86_MEM32(E - 0x30) = node;

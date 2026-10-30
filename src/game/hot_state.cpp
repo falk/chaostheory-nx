@@ -159,7 +159,9 @@ void Flush(X86Context& ctx, uint8_t* base) {
             HOT_PATH(g_paths, 3);
             const int32_t n = int32_t(r.edi - self - l.nodes) >> 3;
             X86_MEM32(E - 0x1C) = l.per;  // push n, pop ecx: the divisor
-            const int32_t q = n / int32_t(l.per);
+            // Both lists have power-of-two widths. Keep the divisors constant so GCC
+            // emits signed shifts/corrections instead of SDIV for every dirty node.
+            const int32_t q = l.per == 16 ? n / 16 : n / 8;
             r.eax = uint32_t(q);
             r.ecx = uint32_t(q) << l.shift;
             r.ecx = uint32_t(int32_t(r.edi - r.ecx - self - l.nodes) >> 3);
