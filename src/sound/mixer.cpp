@@ -440,11 +440,24 @@ void Render(float* out, uint32_t frames) {
     std::memset(out, 0, frames * kOuts * sizeof(float));
     static std::vector<float> send;  // the output thread alone renders
     send.assign(frames, 0.0f);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
-    for (auto& [obj, v] : g_voices) {
-        if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
-        MixVoice(v, out, send.data(), frames);
+    // The voices this block mixes are the ones audible at its start, read under one short hold of the lock; each is
+    // then mixed under a hold of its own, so a title's call (the game thread sets volumes and positions all frame)
+    // waits for one voice's block at most rather than the whole mix. Voices started together all begin in the same
+    // block; one stopped or freed meanwhile is looked up again and left out.
+    auto audible = [](const Voice& v) { return !(v.paused || v.sync || (!v.stream && !v.playing)); };
+    static std::vector<uint32_t> keys;  // the output thread alone renders
+    keys.clear();
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        for (auto& [obj, v] : g_voices)
+            if (audible(v)) keys.push_back(obj);
     }
+    for (uint32_t key : keys) {
+        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        auto it = g_voices.find(key);
+        if (it != g_voices.end() && audible(it->second)) MixVoice(it->second, out, send.data(), frames);
+    }
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_reverb.Run(send.data(), out, frames);
     if (::film::Mix) ::film::Mix(out, frames);  // the films' sound
 }
