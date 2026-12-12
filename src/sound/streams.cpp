@@ -47,14 +47,17 @@ HLE_STDCALL(DirectSoundCreateStream, 2) {
     return 0;
 }
 
+// VoiceCensus reads the counters under g_lock. Entries are never
+// erased, so each method can keep its counter across map insertions.
 #define STREAM(name, nargs)                                     \
     static uint32_t str_##name(Voice& v, const Args& a);        \
     HLE_STDCALL(CDirectSoundStream_##name, nargs) {             \
-        g_stream_calls[#name]++;                                \
         uint32_t r;                                             \
         std::vector<Done> flushed;                              \
         {                                                       \
             std::lock_guard<std::recursive_mutex> lock(g_lock); \
+            static unsigned& calls = g_stream_calls[#name];     \
+            ++calls;                                            \
             Voice* v = Find(a[0]);                              \
             r = v ? str_##name(*v, a) : kErrorFail;             \
             flushed.swap(t_flushed);                            \

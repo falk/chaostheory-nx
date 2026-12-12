@@ -8,10 +8,15 @@
 #   -t seconds per launch (default 240)   -o log folder (default out/ryubing)   -k keep the NROs on the SD card as they are
 # env.txt in the SD folder holds the options (NAME=value lines); pad-<n>.txt, when there, becomes pad.txt for launch n,
 # so XBE_PAD_SCRIPT=sdmc:/switch/chaostheory/pad.txt in env.txt plays one script per launch.
-# Runs through kisak-switch-v2's run-ryubing-until.sh (Xvfb, lavapipe, the shared emulator lock); RYUBING_UNTIL to
+# Runs through kisak-switch-v2's run-ryubing-until.sh (Xvfb, NVIDIA Vulkan, the shared emulator lock); RYUBING_UNTIL to
 # point elsewhere.
 set -e
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+# Use the NVIDIA GPU even when the shared helper defaults to software Vulkan.
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json
+export __NV_PRIME_RENDER_OFFLOAD=1
+export __VK_LAYER_NV_optimus=NVIDIA_only
+[ -f "$VK_DRIVER_FILES" ] || { echo "NVIDIA Vulkan driver not found: $VK_DRIVER_FILES"; exit 1; }
 IMAGE=chaostheory; MAX=4; SECS=240; OUT=$REPO/out/ryubing; KEEP=0
 while getopts i:n:t:o:k opt; do
     case $opt in i) IMAGE=$OPTARG ;; n) MAX=$OPTARG ;; t) SECS=$OPTARG ;; o) OUT=$OPTARG ;; k) KEEP=1 ;; *) sed -n 2,12p "$0"; exit 2 ;; esac

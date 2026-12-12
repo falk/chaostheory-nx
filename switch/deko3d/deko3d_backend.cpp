@@ -43,6 +43,7 @@
 #include "shader_cache.h"
 #include "draw_cache.h"
 #include "constant_runs.h"
+#include "cpu_interval.h"
 #include "debug_menu.h"
 
 // every memory block made (dkMemBlockCreate wrapped at link time, -Wl,--wrap; deko3d itself never calls it), for
@@ -515,9 +516,15 @@ void AlignGlow(float* texsize, float fx, float fy, uint32_t scene_w, uint32_t sc
     texsize[3] += 10.77f / float(scene_h) * fy;
 }
 
+struct VertexVariant {
+    const DkShader* shader = nullptr;
+    uint8_t unit_w = 0;
+};
+
 // the draw's shaders: what they are made from and their cache keys
 struct DrawShaders {
     bool prog = false, quad = false, fixed_transform = false;
+    uint8_t unit_w = 0;
     bool gs = false;  // a quad of triangles: its stretch taken back out by quad_gs_ rather than in the pixel shader
     FixedKey fk;
     uint64_t vkey = 0, pkey = 0;
@@ -584,6 +591,12 @@ const char* kFbCopyPs = R"(#version 460
 layout(location = 0) out vec4 o;
 layout(binding = 0) uniform sampler2D img;
 void main() { o = texelFetch(img, ivec2(gl_FragCoord.xy), 0); }
+)";
+// One display pixel per BGRA8 texel with an identity gamma ramp.
+const char* kPresentDirectPs = R"(#version 460
+layout(location = 0) out vec4 o;
+layout(binding = 0) uniform sampler2D img;
+void main() { o = vec4(texelFetch(img, ivec2(gl_FragCoord.xy), 0).rgb, 1.0); }
 )";
 const char* kPresentPs = R"(#version 460
 layout(location = 0) in vec2 uv;
@@ -770,6 +783,7 @@ private:
     void Screenshot(const Surface& front);
     void WriteTargetTga(Target& t, const char* suffix);
     void LogPerf();
+    void LogCpu();
     void ReleaseOldTextures();
     void PresentPass(Target& t, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 
@@ -818,14 +832,19 @@ private:
     // CT_LIGHT_BARRIERS=1: a hazard between 3D draws alone (a target drawn, then sampled; sampled, then drawn) waits
     // for the fragments and drops the texture cache, without the full barrier's idle GPU and L2 flush; light_clock_
     // counts both kinds. 2: feedback copies drawn by the 3D engine too (FeedbackDraw), so theirs are light as well
+    // Mode 3 limits fragment ordering to the small BGRA8 images used for glow.
+#ifdef CT_IMAGE_SC3
+    int light_barriers_ = 3;
+#else
     int light_barriers_ = 0;
+#endif
     // CT_FB_DRAW=0: the copy of a target a draw samples while drawing into it (the glow chain's up steps, the glow
     // composite onto the scene, the goggles' full screen passes) made by the 2D engine's blit, as before, rather than
     // drawn by the 3D engine (FeedbackDraw). The barriers stay what the hazards ask for either way; only the engine
     // that copies changes. The 2D engine moves about a pixel a clock: a 1280x720 copy took ~2 ms of the 640x480*
     // passes on the console (960x540 ~1.1 ms), the 3D engine's copy a tenth of that
     bool fb_draw_ = true;
-    bool FbDrawn() const { return fb_draw_ || light_barriers_ >= 2; }
+    bool FbDrawn() const { return fb_draw_ || light_barriers_ == 2; }
     // CT_ALPHA_GUARD=1 (diagnostics): an alpha-only draw also blends its colour as ZERO, ONE, so a write mask the
     // GPU did not honour still leaves the colour as it was
     bool alpha_guard_ = false;
@@ -877,9 +896,11 @@ private:
     // the title's gamma ramp (red, green, blue, 256 each) as a 256 x 1 lookup the present pass reads, when not identity
     uint8_t ramp_[768] = {};
     bool ramp_dirty_ = false;
+    bool ramp_identity_ = false;
     Img lut_;
     const DkShader* present_vs_ = nullptr;
     const DkShader* present_ps_ = nullptr;
+    const DkShader* present_direct_ps_ = nullptr;
     const DkShader* quad_gs_ = nullptr;  // full screen passes drawn as triangles (dk::QuadGeometryGlsl)
     const DkShader* depth_copy_ps_ = nullptr;
     const DkShader* depth_colour_ps_ = nullptr;
@@ -944,10 +965,11 @@ private:
     std::unordered_map<uint64_t, Img> staging_;
     Img* Staging(uint32_t w, uint32_t h);
 
-    std::unordered_map<uint64_t, const DkShader*> vshaders_, pshaders_;
+    std::unordered_map<uint64_t, VertexVariant> vshaders_;
+    std::unordered_map<uint64_t, const DkShader*> pshaders_;
     std::unordered_map<uint64_t, uint64_t> vpending_, ppending_;  // draw keys of shaders on the worker: their hashes
     uint64_t last_vs_key_ = 0, last_ps_key_ = 0;
-    const DkShader* last_vs_ = nullptr;
+    VertexVariant last_vs_;
     const DkShader* last_ps_ = nullptr;
     // the constant blocks last bound, in this frame's ring (0: none yet)
     std::array<std::array<float, 4>, 192> last_vc_{};
@@ -990,6 +1012,7 @@ private:
         double assemble = 0, bind = 0, consts = 0, geometry = 0;  // parts of draw
         uint64_t draws = 0, upload = 0, texups = 0, barriers = 0, syncs = 0, compiles = 0;
         uint64_t state_checks = 0, state_emits = 0, sampler_hits = 0, light_barriers = 0;
+        uint64_t constant_runs = 0, constant_bytes = 0;
     } perf_;
     // what the draws asked for, to find anything dropped or unsupported (logged with the perf lines)
     struct Census {
@@ -1054,6 +1077,8 @@ private:
     uint32_t gpu_frames_ = 0;
     uint32_t shot_every_ = 0;
     Clock::time_point shot_check_ = Clock::now();
+    bool cpu_diag_ = false;
+    ctdiag::CpuInterval cpu_game_, cpu_render_;
 };
 
 // --- device, frames, memory ---
@@ -1075,8 +1100,10 @@ bool DekoBackend::Init(uint32_t width, uint32_t height) {
         }
         if (const char* e = std::getenv("CT_TRACE_SECONDS")) std::sscanf(e, "%lf-%lf", &trace_t_lo_, &trace_t_hi_);
         if (const char* e = std::getenv("CT_PERF_DIAG"); e && *e == '1') passes_ = true;
+        if (const char* e = std::getenv("CT_CPU_DIAG"); e && *e == '1')
+            cpu_diag_ = true, LOGI("deko3d: paired CPU service counters enabled (no sampling)");
         if (const char* e = std::getenv("CT_RT_COMPRESS"); e && *e == '0') rt_compress_ = 0;
-        if (const char* e = std::getenv("CT_LIGHT_BARRIERS"); e && (*e == '1' || *e == '2')) light_barriers_ = *e - '0';
+        if (const char* e = std::getenv("CT_LIGHT_BARRIERS"); e && *e >= '0' && *e <= '3') light_barriers_ = *e - '0';
         if (const char* e = std::getenv("CT_UNUSED_STAGES"); e && *e == '1') skip_unused_ = false;
         if (const char* e = std::getenv("CT_ALPHA_GUARD"); e && *e == '1') alpha_guard_ = true, LOGI("deko3d: alpha guard on");
         if (const char* e = std::getenv("CT_ANISO"); e && *e) aniso_ = uint32_t(std::clamp(std::atoi(e), 1, 16));
@@ -1173,6 +1200,7 @@ bool DekoBackend::Init(uint32_t width, uint32_t height) {
     ramp_dirty_ = true;
     present_vs_ = shaders_.Get(ShaderCache::kVertex, kPresentVs);
     present_ps_ = shaders_.Get(ShaderCache::kFragment, kPresentPs);
+    present_direct_ps_ = shaders_.Get(ShaderCache::kFragment, kPresentDirectPs);
     quad_gs_ = shaders_.Get(ShaderCache::kGeometry, dk::QuadGeometryGlsl());
     Submit(true);
     if (FILE* f = std::fopen("sdmc:/switch/chaostheory/shots", "r")) {
@@ -1422,7 +1450,9 @@ void DekoBackend::LightBarrier() {
 // before an access to img: a barrier when an access of this epoch conflicts with it (deko9's HazardCheck)
 void DekoBackend::Hazard(Img& img, Access a) {
     uint64_t c = clock_;
-    if (light_barriers_) {
+    const bool small_color = img.fmt == DkImageFormat_BGRA8_Unorm && img.w == img.h &&
+        img.w >= 16 && img.w <= 256 && !(img.w & (img.w - 1));
+    if (light_barriers_ && (light_barriers_ != 3 || small_color)) {
         // the copy and 2D engines are ordered by full barriers only: any of their accesses on either side takes one
         uint64_t l = light_clock_;
         bool full = false, light = false;
@@ -1752,13 +1782,15 @@ Img* DekoBackend::Staging(uint32_t w, uint32_t h) {
 // --- shaders ---
 
 void DekoBackend::EnsureShaders(const State& s, const Assembled& a, DrawShaders& sh) {
-    if (last_vs_ && last_vs_key_ == sh.vkey) {
-        sh.vs = last_vs_;
+    if (last_vs_.shader && last_vs_key_ == sh.vkey) {
+        sh.vs = last_vs_.shader;
+        sh.unit_w = last_vs_.unit_w;
         return;
     }
     auto vit = vshaders_.find(sh.vkey);
     if (vit != vshaders_.end()) {
-        sh.vs = vit->second;
+        sh.vs = vit->second.shader;
+        sh.unit_w = vit->second.unit_w;
     } else {
         auto t = Clock::now();
         ShaderCache::Result r;
@@ -1782,11 +1814,12 @@ void DekoBackend::EnsureShaders(const State& s, const Assembled& a, DrawShaders&
         }
         if (pv != vpending_.end()) vpending_.erase(pv);
         sh.vs = r.shader;
-        vshaders_[sh.vkey] = sh.vs;
+        if (sh.prog) sh.unit_w = dk::UnitTextureW(s.vs->program);
+        vshaders_[sh.vkey] = {sh.vs, sh.unit_w};
         perf_.compiles++;
     }
     last_vs_key_ = sh.vkey;
-    last_vs_ = sh.vs;
+    last_vs_ = {sh.vs, sh.unit_w};
 }
 
 // a base pass (depth tested and written, not EQUAL) left out while its shader compiles: its later passes (EQUAL) are
@@ -2005,6 +2038,12 @@ void DekoBackend::BindTexture(const State& s, int i, Stage& st, bool sampled) {
             if (!t.fb) {
                 t.fb = std::make_unique<Img>();
                 uint32_t flags = DkImageFlags_Usage2DEngine | (FbDrawn() ? DkImageFlags_UsageRender : 0);
+#ifdef CT_IMAGE_SC3
+                // The scene copy benefits from the same lossless compression as its source.
+                // Keep the small glow copies uncompressed, as measured on the Lite.
+                if (FbDrawn() && t.img.fmt == DkImageFormat_BGRA8_Unorm && t.img.w == 1280 && t.img.h == 720)
+                    flags |= rt_compress_;
+#endif
                 if (!CreateImage(*t.fb, DkImageType_2D, t.img.fmt, t.img.w, t.img.h, 1, 1, flags)) {
                     t.fb.reset();
                     return;
@@ -2336,6 +2375,8 @@ void DekoBackend::PushChanged(const Mem& ubo, void* shadow, const void* now, uin
     auto* sh = static_cast<uint8_t*>(shadow);
     auto* nw = static_cast<const uint8_t*>(now);
     dk::ChangedConstantRuns(sh, nw, bytes, consts_valid_, [&](uint32_t off, uint32_t n) {
+        ++perf_.constant_runs;
+        perf_.constant_bytes += n;
         dkCmdBufPushConstants(cmd_, ubo.gpu, ubo.size, off, n, nw + off);
         std::memcpy(sh + off, nw + off, n);
         perf_.upload += n;
@@ -2823,6 +2864,32 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
         return;
     }
     pk.quad = sh.quad && !sh.gs;
+    if (pk.programmable && !pk.quad) {
+        for (unsigned i = 0; i < 4; ++i) {
+            // The geometry shader extrapolates with weights summing to
+            // one, preserving a constant W. Keep all target UV corrections.
+            if (sh.gs) {
+                dk::SpecializeTexture(pk, i, (sh.unit_w >> i) & 1, false, false);
+                continue;
+            }
+            // SetConstants applies half-texel offsets to targets, and a
+            // separate correction to the glow composite's first stage.
+            bool plain = st.img[i] && !st.rt[i] && !(i == 0 && st.align_glow);
+            bool unorm = false;
+            if (plain) {
+                switch (st.img[i]->fmt) {
+                    case DkImageFormat_RGBA_BC1:
+                    case DkImageFormat_RGBA_BC2:
+                    case DkImageFormat_RGBA_BC3:
+                    case DkImageFormat_BGRA8_Unorm:
+                    case DkImageFormat_RGBA8_Unorm: unorm = true; break;
+                    default: break;
+                }
+            }
+            bool identity = plain && st.fx[i] == 1 && st.fy[i] == 1;
+            dk::SpecializeTexture(pk, i, (sh.unit_w >> i) & 1, identity, unorm);
+        }
+    }
     bool atest = Simple(s, kMAlphaTestEnable) != 0;
     sh.pkey = Hash(&pk, sizeof(pk)) ^ (atest ? 0 : 0xA1FA7E57ull);
     if (last_ps_ && last_ps_key_ == sh.pkey) {
@@ -3358,6 +3425,13 @@ void DekoBackend::Present(const Surface& front) {
 
     if (ramp_dirty_) {
         ramp_dirty_ = false;
+        ramp_identity_ = true;
+        for (size_t i = 0; i < sizeof(ramp_); ++i) {
+            if (ramp_[i] != uint8_t(i)) {
+                ramp_identity_ = false;
+                break;
+            }
+        }
         uint8_t px[256 * 4];
         for (int i = 0; i < 256; i++)
             px[i * 4] = ramp_[512 + i], px[i * 4 + 1] = ramp_[256 + i], px[i * 4 + 2] = ramp_[i], px[i * 4 + 3] = 255;
@@ -3493,7 +3567,10 @@ void DekoBackend::PresentPass(Target& t, uint32_t x, uint32_t y, uint32_t w, uin
     ++draw_epoch_;
     Hazard(t.img, Access::Sample);
     Hazard(lut_, Access::Sample);
-    const DkShader* shaders[2] = {present_vs_, present_ps_};
+    // gl_FragCoord addresses the source directly only for an unscaled image at the origin.
+    bool direct = ramp_identity_ && present_direct_ps_ && !x && !y && w == AW(t) && h == AH(t) &&
+                  t.img.fmt == DkImageFormat_BGRA8_Unorm;
+    const DkShader* shaders[2] = {present_vs_, direct ? present_direct_ps_ : present_ps_};
     dkCmdBufBindShaders(cmd_, DkStageFlag_GraphicsMask, shaders, 2);
     DkSampler lin;
     dkSamplerDefaults(&lin);
@@ -3883,6 +3960,34 @@ void DekoBackend::LogAsyncShaders() {
     async_ = AsyncDraws{};
 }
 
+void DekoBackend::LogCpu() {
+    Handle game = INVALID_HANDLE;
+    for (const auto& t : kernel::Threads())
+        if (t->id == 0x14) game = Handle(t->host_thread);
+    auto report = [&](const char* name, Handle handle, ctdiag::CpuInterval& interval) {
+        u64 ticks = 0;
+        const u64 before = armGetSystemTick();
+        const Result rc = handle ? svcGetInfo(&ticks, InfoType_ThreadTickCount, handle, UINT64_MAX) : 1;
+        const u64 after = armGetSystemTick();
+        const bool clock_ok = after >= before;
+        const u64 uncertainty = clock_ok ? after - before : 0;
+        const auto delta = interval.Take({handle, before + uncertainty / 2, ticks, frame_, uncertainty,
+                                          R_SUCCEEDED(rc) && clock_ok});
+        const u64 frequency = armGetSystemTickFreq();
+        const double ms = 1000.0 / double(frequency);
+        const double cpu = delta.valid ? double(delta.cpu) * ms / double(delta.frames) : -1;
+        const double wall = delta.valid ? double(delta.wall) * ms / double(delta.frames) : -1;
+        const double percent = delta.valid ? 100.0 * double(delta.cpu) / double(delta.wall) : -1;
+        LOGI("deko3d: CPU service %s valid=%d rc=%X cpu_ms_per_frame=%.3f wall_ms_per_frame=%.3f cpu_pct=%.2f "
+             "frames=%llu cpu_ticks=%llu wall_ticks=%llu tick_hz=%llu end_ticks=%llu query_us=%.2f",
+             name, int(delta.valid), rc, cpu, wall, percent, (unsigned long long)delta.frames,
+             (unsigned long long)delta.cpu, (unsigned long long)delta.wall, (unsigned long long)frequency,
+             (unsigned long long)(before + uncertainty / 2), clock_ok ? uncertainty * ms * 1000 : -1);
+    };
+    report("game_14", game, cpu_game_);
+    report("render", CUR_THREAD_HANDLE, cpu_render_);
+}
+
 void DekoBackend::LogPerf() {
     double el = Ms(perf_t_);
     if (el < 2000.0) return;
@@ -3890,6 +3995,7 @@ void DekoBackend::LogPerf() {
     double n = double(frame_ - last_frame);
     last_frame = frame_;
     if (n <= 0) return;
+    if (cpu_diag_ && !roi_) LogCpu();
     double title_wait = wait_ns_.exchange(0) / 1e6 / n;
     if (!roi_) {
         LOGI("deko3d: draw parts per frame: assemble %.2f ms, textures %.2f ms, constants %.2f ms, geometry %.2f ms",
@@ -3899,6 +4005,8 @@ void DekoBackend::LogPerf() {
              n * 1000.0 / el, perf_.draws / n, perf_.draw / n, perf_.present / n, perf_.wait / n, title_wait, perf_.syncs / n, perf_.sync / n,
              perf_.texups / n, perf_.texup / n, perf_.upload / n / 1048576.0, perf_.barriers / n, (unsigned long long)perf_.compiles,
              perf_.compile, targets_.size(), textures_.size());
+        LOGI("deko3d: constant uploads %.1f runs %.1f KB per frame",
+             perf_.constant_runs / n, perf_.constant_bytes / n / 1024.0);
         if (light_barriers_) LOGI("deko3d: %.1f light barriers per frame", perf_.light_barriers / n);
     }
     {

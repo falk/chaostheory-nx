@@ -15,7 +15,7 @@ enum Item : int {
     kZcull,          // CT_ZCULL: 1 on, 0 off (the queue is made again)
     kRcpClamp,       // CT_RCP_CLAMP
     kDynRes,         // 0 dynamic, 1 fixed 1.0, 2 fixed 0.75 (CT_DYN_RES)
-    kLightBarriers,  // CT_LIGHT_BARRIERS 0, 1, 2
+    kLightBarriers,  // CT_LIGHT_BARRIERS 0 full, 1 light, 2 force 3D feedback, 3 small color
     kFbDraw,         // CT_FB_DRAW: 1 feedback copies drawn by the 3D engine (default), 0 blitted by the 2D engine
     kGlowTaps,       // CT_GLOW_TAPS 0 (all) .. 8
     kGlowFast,       // CT_GLOW_FAST 0 (looped taps), 1 (written out), 2 (and shared between stages sampling one point)

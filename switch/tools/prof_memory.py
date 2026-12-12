@@ -71,7 +71,14 @@ def main():
     p.add_argument('--json', type=Path, required=True)
     p.add_argument('--derived', action='store_true', help='infer aliases within straight-line ARM blocks')
     p.add_argument('--objdump', type=Path, default=Path('/opt/devkitpro/devkitA64/bin/aarch64-none-elf-objdump'))
+    p.add_argument('--source-prefix-map', action='append', default=[], metavar='OLD=NEW')
     a = p.parse_args()
+    source_maps = []
+    for value in a.source_prefix_map:
+        old, sep, new = value.partition('=')
+        if not sep or not old or not new:
+            p.error('--source-prefix-map requires OLD=NEW')
+        source_maps.append((Path(old), Path(new)))
     data = json.loads(a.regions.read_text())
     if hashlib.sha256(a.elf.read_bytes()).hexdigest() != data['elf_sha256']:
         raise ValueError('ELF hash differs from the source-region report')
@@ -79,14 +86,25 @@ def main():
                  row['arm_mnemonic'].startswith(('ld', 'st')))
     wanted_sources = set(data['source_sha256'])
     locations, functions = {}, {}
+    matched_units = 0
     with a.elf.open('rb') as stream:
         dwarf = ELFFile(stream).get_dwarf_info()
         parser = LocationParser(dwarf.location_lists())
         for cu in dwarf.iter_CUs():
             top = cu.get_top_DIE()
             name = top.attributes.get('DW_AT_name')
-            if not name or name.value.decode(errors='replace') not in wanted_sources:
+            if not name:
                 continue
+            source = Path(name.value.decode(errors='replace'))
+            for old, new in source_maps:
+                if source.is_relative_to(old):
+                    source = new / source.relative_to(old)
+                    break
+            if str(source) not in wanted_sources:
+                continue
+            if hashlib.sha256(source.read_bytes()).hexdigest() != data['source_sha256'][str(source)]:
+                raise ValueError(f'generated source hash changed: {source}')
+            matched_units += 1
             matched = 0
             for die in cu.iter_DIEs():
                 if die.tag != 'DW_TAG_subprogram' or 'DW_AT_low_pc' not in die.attributes or 'DW_AT_high_pc' not in die.attributes:
@@ -123,6 +141,8 @@ def main():
             # Referenced declarations can be parsed again if a later CU needs one.
             cu._dielist.clear()
             cu._diemap.clear()
+    if not matched_units or not locations:
+        raise ValueError('no sampled generated DWARF functions matched; check --source-prefix-map')
     inferred = {}
     if a.derived:
         intervals = sorted(functions)
@@ -180,7 +200,7 @@ def main():
         counts[kind] += n
         by_region[(row['category'], kind)] += n
         details.append(dict(row, memory_origin=kind, live_parameter_registers=regs))
-    result = {'elf_sha256': data['elf_sha256'], 'all_samples': data['samples'], 'memory_samples': sum(counts.values()),
+    result = {'elf_sha256': data['elf_sha256'], 'matched_compilation_units': matched_units, 'matched_memory_pcs': len(locations), 'all_samples': data['samples'], 'memory_samples': sum(counts.values()),
               'counts': dict(counts), 'regions': [{'region': k[0], 'kind': k[1], 'samples': n} for k, n in by_region.most_common()],
               'pcs': details, 'method': 'live DWARF roots' + (' plus conservative within-block ARM pointer derivation' if a.derived else '; derived pointers unresolved'),
               'limitations': ['debug information can be incomplete in optimized code',

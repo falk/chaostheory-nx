@@ -65,6 +65,23 @@ latter are **not** all context accesses. Raw PC sampling is intrusive periodic
 paused-thread sampling and includes waiting states, rather than only CPU-running
 cycles. Prefer pooled fixed-scene windows over individual 8–25-sample frames.
 
+## Estimating the scope of a native rewrite
+
+Use a game thread capture with matching `stacks.folded` and `timing.json`
+from the same sampling window. Pass eight-digit guest addresses or quote
+exact host symbols that contain spaces.
+
+```sh
+python3 switch/tools/profile_scope.py out/goal720/tripdeep \
+    0019651E 001A1B95 00269BD9 001C5436 00278534
+```
+
+The inclusive union counts each stack once if it contains any target.
+Self counts samples ending in a target. The remaining samples end in
+callees, ranked by leaf symbol. Check which of those calls a rewrite
+would actually eliminate. Times scale sample shares by mean wall time
+and include waits. Use paired hardware timings to measure savings.
+
 ## Profiler quality changes
 
 `ct_prof.cpp` now measures each CPU counter with its own wall-clock timestamp.
@@ -82,6 +99,80 @@ Full cumulative raw-PC exports default to every 60 seconds instead of every ten;
 which the effective sample rate must expose. Ten-second summary reports remain.
 
 ## The next useful stock-clock run
+
+### CPU service counters without the sampler
+
+`CT_CPU_DIAG=1` adds ordinary gameplay reports for the game thread (guest ID
+0x14) and render thread using `svcGetInfo(ThreadTickCount)`. It defaults off and
+does not suspend threads or walk stacks. Use `CT_PROF=0` for this diagnostic.
+This separates CPU service time from the renderer's existing title active
+wall time, which may contain other waits. The two threads can overlap, so
+their CPU times must not be added to infer elapsed frame time.
+
+Each thread's counter is paired with the midpoint of its own query and the
+rendered-frame counter. Reports include raw CPU/wall ticks, tick frequency,
+query duration and validity. First samples, failed queries, replaced handles,
+counter/clock resets and intervals with no new rendered frames are unavailable.
+CPU deltas exceeding wall time beyond query-latency uncertainty are rejected.
+The normal rendering path and existing member offsets are preserved; new
+diagnostic state is appended to the backend. No performance gain is claimed
+from this instrumentation. Measure enabled/disabled perturbation on hardware.
+
+```sh
+python3 switch/tools/cpu_report.py mission.log START END --json out/cpu-window.json
+```
+
+The reader keeps whole valid intervals in the selected steady scene and last
+process epoch, deduplicates reports, weights by frames/time, and keeps invalid
+counts explicit. Interval starts are estimated from log timestamps and paired
+durations; logging latency affects boundary alignment. Raw ticks are retained
+in the original log. Host/AArch64 interval tests and reader tests pass. A
+150-second NVIDIA smoke run completed normally with sampling disabled and
+valid game/render intervals. This validates collection, not Switch timing.
+
+`out/hardware-cpu-diag-20261030/kit/` contains the matching NRO, ELF, symbols,
+source archives, hashes and separate timing/CPU/profile presets. All experimental
+coalescing is disabled in these presets. The isolated GCC compiler probe is not
+included. The next hardware run should first measure pure timing, then CPU
+service time, and finally a separate PC profile in the same warmed scene.
+
+### Recovered run15 hardware frame breakdown (2026-10-30)
+
+The original console log remains available at
+`/mnt/multipass/home/ubuntu/chaostheory-nx/out/nxlink/run15.log`.
+The requested 200–280 second window contains whole renderer intervals from
+201.627 to 278.366 seconds: 3,479 frames, approximately 45.55 FPS / 21.95 ms
+per frame. Logged clocks are CPU 1020 MHz, GPU 460.8 MHz, memory 1600 MHz.
+No shaders compiled in that selected window.
+
+Frame-weighted title active wall time is 21.92 ms, GPU execution 14.18 ms,
+render-thread wait 0.028 ms and GPU wait 0.009 ms. The CPU/runtime-side frame
+path therefore exceeds the 16.67 ms budget for 60 FPS by about 5.3 ms while
+the GPU's reported work fits within it. CPU and GPU work overlap: adding
+these timings would double-count elapsed time. Title active wall time is
+not a CPU service counter and can contain waits outside the measured renderer
+and GPU waits. This is an older profiler-enabled capture, not a current
+unsampled hardware A/B.
+
+Means of the rounded renderer CPU subreports in the same requested window
+are assembly 1.10 ms, textures 2.24 ms, constants 2.16 ms and geometry 1.68 ms.
+They are not additional costs to add to title wall time: the render thread
+can overlap game execution. Constant preparation/upload and texture handling
+are concrete CPU optimization candidates alongside generated game code.
+Reducing resolution alone is not supported as the first intervention by
+this window's near-zero measured graphics waits.
+
+Those near-zero waits also mean that faster renderer CPU stages need not
+shorten the title's critical path. A subsequent opt-in constant-upload
+coalescing experiment reduced command count by about 22% and measured constant
+handling in NVIDIA emulator runs, but its reversed-order frame-time results
+were mixed. It remains an optional hardware-test candidate, not an established
+FPS improvement. The larger remaining target is game-thread execution and
+capture, including generated code and its synchronization overhead.
+
+The recovered summary, source-log hash and subreport averaging limits are in
+`out/switch-bottleneck-review-20261030/`. These hardware observations supersede
+using emulator CPU/GPU timings to explain the console's frame rate.
 
 Hardware is required to establish Switch gains and memory/cache behavior. It is
 not required to validate generated-code semantics or analyze existing samples.

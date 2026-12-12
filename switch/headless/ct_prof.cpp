@@ -32,6 +32,7 @@
 #include "kernel/kernel.h"
 #include "xdk/hle.h"
 #include "xdk/layout.h"
+#include "profile_chains.h"
 
 extern "C" void ct_prof_anchor() {}
 extern "C" int __system_argc;
@@ -41,6 +42,7 @@ namespace {
 
 constexpr int kFrames = 256;  // storage bound, not the default work per sample
 int g_stack_frames = 12;
+bool g_callchains = false;
 constexpr uint32_t kSwapCount = SYM(D3D_Device) + XDK_CDevice_SwapCount;
 constexpr uint32_t kNone = 0xFFFFFFFFu;
 
@@ -127,6 +129,8 @@ struct Target {
     Handle handle;
     uint64_t stack_lo = 0, stack_hi = 0;
     Counts total, window, frame;  // the whole run, the last 10 s, the current frame (game thread)
+    ct::profile::Chains chains{};
+    uint64_t chains_start_sample = 0;
     uint64_t depth_samples = 0, depth_sum = 0, depth_capped = 0, max_stack_bytes = 0;
     uint32_t max_depth = 0;
     uint64_t attempts = 0, pause_failures = 0, context_failures = 0, resume_failures = 0;
@@ -197,13 +201,16 @@ bool Sample(Target& t, bool per_frame) {
     uint32_t self = FuncOf(pc);
     // inclusive: each function once per sample (a return address points after its call: one instruction back)
     uint32_t funcs[kFrames + 2];
+    uint32_t ordered[kFrames + 2];
     int nf = 0;
     for (int i = 0; i < n; i++) {
         uint32_t f = i == 0 ? self : FuncOf(Off(addrs[i] - 4));
+        ordered[i] = f;  // retain unknown frames as gaps, rather than joining across them
         if (f == kNone && i) continue;
         if (std::find(funcs, funcs + nf, f) != funcs + nf) continue;
         funcs[nf++] = f;
     }
+    if (g_callchains) t.chains.Add(ordered, size_t(n));
     Count(t.total, pc, self, funcs, nf);
     Count(t.window, pc, self, funcs, nf);
     if (per_frame) Count(t.frame, pc, self, funcs, nf);
@@ -243,6 +250,42 @@ void WriteTable(std::vector<Target>& targets) {
         stream('S', t.total.self);
         stream('I', t.total.incl);
         stream('P', t.total.pcs);
+        if (g_callchains) {
+            LOGI("profchains: begin thread=%X start=%llu end=%llu accepted=%llu dropped=%llu paths=%zu",
+                 t.id, (unsigned long long)t.chains_start_sample, (unsigned long long)t.total.samples,
+                 (unsigned long long)t.chains.accepted,
+                 (unsigned long long)t.chains.dropped, t.chains.paths.size());
+            unsigned path_id = 0;
+            for (const auto& [path, samples] : t.chains.paths) {
+                std::string key;
+                for (uint32_t address : path) {
+                    char word[16];
+                    std::snprintf(word, sizeof(word), "%s%X", key.empty() ? "" : ",", address);
+                    key += word;
+                }
+                if (key.size() <= 384) {
+                    LOGI("profchains: C %s %llu", key.c_str(), (unsigned long long)samples);
+                } else {
+                    // OutputDebugString transports may truncate at 1 KiB even
+                    // though our logger accepts more. Fragment deep paths.
+                    LOGI("profchains: B id=%u samples=%llu nodes=%zu", path_id,
+                         (unsigned long long)samples, path.size());
+                    for (size_t first = 0; first < path.size(); first += 40) {
+                        std::string part;
+                        for (size_t i = first; i < std::min(first + 40, path.size()); ++i) {
+                            char word[16];
+                            std::snprintf(word, sizeof(word), "%s%X", part.empty() ? "" : ",", path[i]);
+                            part += word;
+                        }
+                        LOGI("profchains: F id=%u at=%zu path=%s", path_id, first, part.c_str());
+                    }
+                    LOGI("profchains: Z id=%u", path_id++);
+                }
+            }
+            LOGI("profchains: end thread=%X", t.id);
+            t.chains.Clear(); // loading paths cannot consume the gameplay interval's capacity
+            t.chains_start_sample = t.total.samples;
+        }
     }
 }
 
@@ -278,6 +321,8 @@ char g_mode = 0;  // '1' the game thread, '2' every guest thread; set before the
 
 void Run(void*) {
     svcSleepThread(3'000'000'000ll);  // the log and the guest threads come up in main
+    const char* chains_env = std::getenv("CT_PROF_CALLCHAINS");
+    g_callchains = chains_env && chains_env[0] == '1';
     const char* mode = &g_mode;
     const bool all = *mode == '2';
     const char* hz_env = std::getenv("CT_PROF_HZ");
@@ -294,6 +339,8 @@ void Run(void*) {
     g_text = mi.addr;
     g_text_size = mi.size;
     LoadSyms();
+    if (g_callchains)
+        LOGI("prof: sampled symbol chains enabled, 16384 paths per thread; adjacent symbols collapsed; counts are samples, not calls");
     LOGI("prof: sampling %s at %d Hz, frames over %.0f ms logged, text %lX size %lX", all ? "every guest thread" : "the game thread",
          hz, slow_ms, g_text, g_text_size);
     std::vector<Target> targets;

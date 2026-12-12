@@ -2,6 +2,22 @@
 #include "cpu/x86_ops.h"
 
 namespace d3d {
+// SC3's D3D_InternalAddRef at 00425080 returns with only EAX, ECX
+// and ESP changed. CallGuest restores all three but leaves the stack
+// writes and dispatch target. The parent can alias the resource.
+inline void AddRefSC3(X86Context& ctx, uint8_t* base, uint32_t resource) {
+    constexpr uint32_t internal = 0x80000;
+    X86_MEM32(ctx.esp - 4) = resource;
+    X86_MEM32(ctx.esp - 8) = 0xFFFFFFF0u;
+    ctx.last_icall = 0x00425080u;
+    const uint32_t common = X86_MEM32(resource);
+    if ((common & 0x7F0000u) == 0x50000u) {
+        const uint32_t parent = X86_MEM32(resource + 0x14);
+        if (parent) X86_MEM32(parent) += internal;
+    }
+    X86_MEM32(resource) += internal;
+}
+
 // Host-side equivalent of the non-destructive D3D_InternalRelease call. Its
 // generic HLE wrapper restores the guest GPRs but leaves these two stack words
 // and last_icall observable. Keep those effects without the dispatch round trip.

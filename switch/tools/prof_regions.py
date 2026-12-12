@@ -14,6 +14,10 @@ import re
 import subprocess
 
 
+def guest_anchors(text):
+    return {m[2]: int(m[1], 16) for m in re.finditer(r'\+([0-9A-F]+) ((?:__imp__|reg_)?sub_[0-9A-F]{8})', text)}
+
+
 def read_snapshots(path, thread):
     snapshots, current = [], None
     epoch, last_n = 0, 0
@@ -40,8 +44,8 @@ def read_snapshots(path, thread):
                 last_n = n
                 timestamp = re.search(r'\[\s*(\d+\.\d+)\]', prefix)
                 current = {'samples': n, 'seconds': float(timestamp[1]) if timestamp else None,
-                           'epoch': epoch, 'P': {}, 'S': {}}
-            elif current and kind in ('P', 'S'):
+                           'epoch': epoch, 'P': {}, 'S': {}, 'I': {}}
+            elif current and kind in ('P', 'S', 'I'):
                 address, count = int(key, 16), int(value)
                 if address in current[kind] and current[kind][address] != count:
                     raise ValueError('conflicting duplicate histogram entry')
@@ -57,6 +61,10 @@ def region_table(path):
     rows = [None]
     for line in path.read_text().splitlines():
         entry = re.match(r'X86_FUNC\(__imp__(sub_[0-9A-F]{8})\)', line)
+        if not entry and line.startswith(('extern "C"', 'static inline')):
+            # pass_esp emits private entries and inline leaves before the
+            # public wrappers. Forward declarations have no opening brace.
+            entry = re.search(r'\buint32_t (?:reg|local)_(sub_[0-9A-F]{8})\([^;]*\)\s*\{', line)
         if entry:
             owner, guest, mnemonic, operands = entry[1], None, None, ''
         insn = re.match(r'\s*// ([0-9A-F]{8}) (\S+)\s*(.*)', line)
@@ -140,7 +148,17 @@ def main():
     p.add_argument('--start-seconds', type=float)
     p.add_argument('--end-seconds', type=float)
     p.add_argument('--json', type=Path, required=True)
+    p.add_argument('--addr2line', type=Path,
+                   help='Override the SDK symbolizer, e.g. llvm-addr2line for Clang inline frames')
+    p.add_argument("--source-prefix-map", action="append", default=[], metavar="OLD=NEW",
+                   help="Map relocated generated source paths recorded in DWARF")
     a = p.parse_args()
+    source_maps = []
+    for mapping in a.source_prefix_map:
+        old, separator, new = mapping.partition("=")
+        if not separator or not old or not new:
+            p.error("--source-prefix-map requires OLD=NEW")
+        source_maps.append((Path(old), Path(new)))
     tools = Path(os.environ.get('DEVKITPRO', '/opt/devkitpro'))/'devkitA64/bin'
     nm = subprocess.check_output([str(tools/'aarch64-none-elf-nm'), '-n', '--defined-only', str(a.elf)], text=True)
     symbols = {}
@@ -148,7 +166,7 @@ def main():
         fields = line.split()
         if len(fields) == 3 and fields[1] in 'TtWw':
             symbols[fields[2]] = int(fields[0], 16)
-    logged = {m[2]: int(m[1], 16) for m in re.finditer(r'\+([0-9A-F]+) ((?:__imp__)?sub_[0-9A-F]{8})', a.log.read_text(errors='replace'))}
+    logged = guest_anchors(a.log.read_text(errors='replace'))
     mismatches = [(name, address, symbols.get(name)) for name, address in logged.items() if symbols.get(name) != address]
     if not logged or mismatches:
         raise ValueError(f'ELF layout mismatch: {len(mismatches)} of {len(logged)} logged guest-function anchors differ; {mismatches[:3]}')
@@ -173,7 +191,7 @@ def main():
     if total != end['samples'] - (start['samples'] if start else 0) or not total:
         raise ValueError('invalid sample window')
     known = [pc for pc in counts if pc != 0xFFFFFFFF]
-    frames = symbolize(tools/'aarch64-none-elf-addr2line', a.elf, known)
+    frames = symbolize(a.addr2line or tools/'aarch64-none-elf-addr2line', a.elf, known)
     instructions = sampled_instructions(tools/'aarch64-none-elf-objdump', a.elf, known)
     tables, source_hashes = {}, {}
     categories, functions, sites, details = Counter(), Counter(), Counter(), []
@@ -192,6 +210,13 @@ def main():
             if not m:
                 continue
             path, line = Path(m[1]), int(m[2])
+            if line == 0:  # DWARF has no source line for this instruction.
+                category = 'unmapped source'
+                continue
+            for old, new in source_maps:
+                if path.is_relative_to(old):
+                    path = new / path.relative_to(old)
+                    break
             if path not in tables:
                 tables[path] = region_table(path)
                 source_hashes[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -234,6 +259,7 @@ def main():
                         for k, n in sites.most_common()],
               'functions': [{'category': k[0], 'function': k[1], 'samples': n} for k, n in functions.most_common()],
               'source_sha256': source_hashes, 'pcs': details,
+              'source_prefix_maps': [dict(old=str(old), new=str(new)) for old, new in source_maps],
               'limitations': ['periodic paused-thread samples include waiting states, not just running CPU',
                               'call regions include necessary guest work; their share is not removable overhead',
                               'source-line attribution can move with compiler scheduling; this is not an instruction-exact cost split']}

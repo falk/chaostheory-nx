@@ -222,6 +222,12 @@ void SetDev(uint32_t off, uint32_t v) { W32(kDevice + off, v); }
 void AddRef(X86Context& ctx, uint32_t res) {
     if (!res) return;
 #if HAS_D3D_InternalAddRef
+#ifdef CT_IMAGE_SC3
+    if constexpr (SYM(D3D_InternalAddRef) == 0x00425080u && !hle::Find("D3D_InternalAddRef").mapped) {
+        AddRefSC3(ctx, g_base, res);
+        return;
+    }
+#endif
     GUEST_CALL(D3D_InternalAddRef, ctx, {res});
 #else
     (void)ctx;
@@ -305,21 +311,77 @@ uint32_t NewSurface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t bpp) {
     return hdr;
 }
 
-// n bytes of g_state from guest memory, marked when they differ
-void SyncBytes(void* to, const void* from, size_t n) {
-    if (SameBytes(to, from, n)) return;
-    std::memcpy(to, from, n);
-    gpu::MarkState(g_state, to, n);
+// Guest inline setters write deferred states without going through the device. Check each range on every
+// draw under the device lock. All five ranges mark pieces in the same word, so publish their union once.
+constexpr size_t kDeferredWord = offsetof(gpu::State, rs) / (64 * gpu::kStatePiece);
+
+template <size_t Offset, size_t Bytes>
+inline uint64_t CopyRange(void* dst, const void* src) {
+    constexpr size_t first = Offset / gpu::kStatePiece, last = (Offset + Bytes - 1) / gpu::kStatePiece;
+    static_assert(first / 64 == kDeferredWord && last / 64 == kDeferredWord);
+    constexpr uint64_t bits = (~0ull << (first % 64)) & (~0ull >> (63 - last % 64));
+    std::memcpy(dst, src, Bytes);
+    return bits;
 }
 
+template <size_t Offset, size_t Bytes>
+inline uint64_t SyncRange(void* dst, const void* src) {
+    return SameBytes(dst, src, Bytes) ? 0 : CopyRange<Offset, Bytes>(dst, src);
+}
+
+constexpr size_t kStageBytes = gpu::kTssBumpEnvMat00 * 4;
+
+#ifdef __SWITCH__
+static_assert(kStageBytes == 88);
+
+template <size_t Stage>
+inline uint32x4_t StageDifference() {
+    auto dst = reinterpret_cast<const uint8_t*>(g_state.tss[Stage].data());
+    auto src = static_cast<const uint8_t*>(HostPtr(kTextureState + Stage * kStageStates * 4));
+    auto diff = [&](unsigned i) { return veorq_u8(vld1q_u8(dst + i), vld1q_u8(src + i)); };
+    // Overlap the last eight bytes so the last load ends exactly at the boundary.
+    auto a = vorrq_u8(diff(0), diff(16));
+    auto b = vorrq_u8(diff(32), diff(48));
+    auto c = vorrq_u8(diff(64), diff(72));
+    return vreinterpretq_u32_u8(vorrq_u8(vorrq_u8(a, b), c));
+}
+
+template <size_t Stage>
+inline uint64_t CopyStage() {
+    constexpr size_t offset = offsetof(gpu::State, tss) + Stage * sizeof(g_state.tss[0]);
+    return CopyRange<offset, kStageBytes>(g_state.tss[Stage].data(), HostPtr(kTextureState + Stage * kStageStates * 4));
+}
+#else
+template <size_t Stage>
+inline uint64_t SyncStage() {
+    constexpr size_t offset = offsetof(gpu::State, tss) + Stage * sizeof(g_state.tss[0]);
+    return SyncRange<offset, gpu::kTssBumpEnvMat00 * 4>(g_state.tss[Stage].data(),
+                                                        HostPtr(kTextureState + Stage * kStageStates * 4));
+}
+#endif
+
 void SyncDeferred() {
-    // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
-    SyncBytes(g_state.rs.data() + gpu::kRsDeferredFirst, HostPtr(kRenderState + gpu::kRsDeferredFirst * 4),
-              (gpu::kRsComplexFirst - gpu::kRsDeferredFirst) * sizeof(uint32_t));
-    for (int s = 0; s < 4; s++) {
-        uint32_t stage = kTextureState + s * kStageStates * 4;
-        SyncBytes(g_state.tss[s].data(), HostPtr(stage), gpu::kTssBumpEnvMat00 * sizeof(uint32_t));
-    }
+    constexpr size_t offset = offsetof(gpu::State, rs) + gpu::kRsDeferredFirst * 4;
+    uint64_t dirty = SyncRange<offset, (gpu::kRsComplexFirst - gpu::kRsDeferredFirst) * 4>(
+        g_state.rs.data() + gpu::kRsDeferredFirst, HostPtr(kRenderState + gpu::kRsDeferredFirst * 4));
+#ifdef __SWITCH__
+    // Pairwise maxima reduce each stage to one lane. Move all four change flags
+    // to the CPU together so each stage can still be copied independently.
+    auto lo = vpmaxq_u32(StageDifference<0>(), StageDifference<1>());
+    auto hi = vpmaxq_u32(StageDifference<2>(), StageDifference<3>());
+    auto changed = vcgtq_u32(vpmaxq_u32(lo, hi), vdupq_n_u32(0));
+    uint64_t flags = vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(changed)), 0);
+    if (flags & 1) dirty |= CopyStage<0>();
+    if (flags & (1ull << 16)) dirty |= CopyStage<1>();
+    if (flags & (1ull << 32)) dirty |= CopyStage<2>();
+    if (flags & (1ull << 48)) dirty |= CopyStage<3>();
+#else
+    dirty |= SyncStage<0>();
+    dirty |= SyncStage<1>();
+    dirty |= SyncStage<2>();
+    dirty |= SyncStage<3>();
+#endif
+    if (dirty) gpu::SetBits(gpu::g_state_dirty[kDeferredWord], dirty);
 }
 
 // The game fogs its world with linear table fog (0x16FAB0), its vertex programs give the distance as
@@ -1366,38 +1428,35 @@ HLE_STDCALL(D3DDevice_SetPixelShader, 1) {
         LOG_FIRST(8, "d3d: SetPixelShader with unknown handle %08X", a[0]);
         return 0;
     }
-    // The definition loads the combiner state like the XDK pushes it. Its 57 values lie in the same pieces of State on
-    // every call: those are marked together after (an atomic per value, hundreds of calls a frame, was most of this
-    // call's time), all of them, so a write that went by without a mark is sent again at the next select
+    // Reload every method, including constants overwritten since the previous
+    // bind. Adjacent runs in D3DPIXELSHADERDEF map to adjacent method words.
     const uint32_t* d = g_state.ps->def;
-    static uint64_t pieces[gpu::kStateWords] = {};
-    static bool have_pieces = false;
-    auto put = [&](uint32_t method, uint32_t v) {
-        uint32_t& to = g_state.simple[method >> 2];
-        to = v;
-        if (have_pieces) return;
-        size_t piece = size_t(reinterpret_cast<const uint8_t*>(&to) - reinterpret_cast<const uint8_t*>(&g_state)) / gpu::kStatePiece;
-        pieces[piece / 64] |= 1ull << (piece % 64);
+    static_assert(offsetof(gpu::State, simple) == 0);
+    // Derive the dirty masks from the same runs, including partial pieces.
+    // The constant offsets let the compiler fold all seven masks.
+    uint64_t pieces[2]{};
+    static_assert(sizeof(g_state.simple) == sizeof(pieces) * 8 * gpu::kStatePiece);
+    auto load = [&](uint32_t method, unsigned first, unsigned count) {
+        std::memcpy(&g_state.simple[method >> 2], d + first, count * sizeof(*d));
+        for (size_t piece = method / gpu::kStatePiece;
+             piece <= (method + count * sizeof(*d) - 1) / gpu::kStatePiece; ++piece)
+            pieces[piece / 64] |= 1ull << (piece % 64);
     };
-    for (int i = 0; i < 8; i++) {
-        put(gpu::kMPsAlphaInputs + i * 4, d[0 + i]);
-        put(gpu::kMPsConstant0 + i * 4, d[10 + i]);
-        put(gpu::kMPsConstant1 + i * 4, d[18 + i]);
-        put(gpu::kMPsAlphaOutputs + i * 4, d[26 + i]);
-        put(gpu::kMPsRgbInputs + i * 4, d[34 + i]);
-        put(gpu::kMPsRgbOutputs + i * 4, d[45 + i]);
-    }
-    put(gpu::kMPsFinalAbcd, d[8]);
-    put(gpu::kMPsFinalEfgh, d[9]);
-    put(gpu::kMPsCompareMode, d[42]);
-    put(gpu::kMPsFinalConstant0, d[43]);
-    put(gpu::kMPsFinalConstant1, d[44]);
-    put(gpu::kMPsCombinerCount, d[53]);
-    put(gpu::kMPsDotMapping, d[55]);
-    put(gpu::kMPsInputTexture, d[56]);
-    have_pieces = true;
-    for (size_t w = 0; w < gpu::kStateWords; w++)
-        if (pieces[w]) gpu::SetBits(gpu::g_state_dirty[w], pieces[w]);
+    static_assert(gpu::kMPsFinalEfgh == gpu::kMPsFinalAbcd + 4);
+    static_assert(gpu::kMPsConstant1 == gpu::kMPsConstant0 + 32 &&
+                  gpu::kMPsAlphaOutputs == gpu::kMPsConstant0 + 64 &&
+                  gpu::kMPsRgbInputs == gpu::kMPsConstant0 + 96);
+    static_assert(gpu::kMPsFinalConstant1 == gpu::kMPsFinalConstant0 + 4);
+    static_assert(gpu::kMPsCombinerCount == gpu::kMPsRgbOutputs + 32);
+    static_assert(gpu::kMPsInputTexture == gpu::kMPsDotMapping + 4);
+    load(gpu::kMPsAlphaInputs, 0, 8);
+    load(gpu::kMPsFinalAbcd, 8, 2);
+    load(gpu::kMPsConstant0, 10, 32);
+    load(gpu::kMPsCompareMode, 42, 1);
+    load(gpu::kMPsFinalConstant0, 43, 2);
+    load(gpu::kMPsRgbOutputs, 45, 9);
+    load(gpu::kMPsDotMapping, 55, 2);
+    for (size_t i = 0; i < 2; ++i) gpu::SetBits(gpu::g_state_dirty[i], pieces[i]);
     SetComplex(gpu::kRsPsTextureModes, d[54]);
     return 0;
 }

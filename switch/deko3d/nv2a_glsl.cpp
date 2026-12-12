@@ -266,12 +266,79 @@ struct In {
 };
 In ParseIn(uint32_t v) { return {v & 0xF, v & 0x10, v & 0xE0}; }
 
+// Most input mappings clamp negative register values to zero. If every
+// subsequent read does that, the producer can use a single saturate instead
+// of clamping to [-1,1] and leaving the next stage to clamp again.
+// Conservatively keep both RGB and alpha signed if either half needs it.
+uint32_t SignedReads(uint32_t inputs) {
+    uint32_t mask = 0;
+    for (; inputs; inputs >>= 8) {
+        In in = ParseIn(inputs);
+        if (in.mod >= 0xC0) mask |= 1u << in.reg;
+        // V1R0_SUM sees the original values even with unsigned input mapping.
+        if (in.reg == 14) mask |= (1u << 5) | (1u << 12);
+    }
+    return mask;
+}
+
+void SignedOutputs(const PixelKey& k, uint32_t count, uint32_t (&masks)[8]) {
+    // The low byte of EFG holds flags. Without a final combiner the fog
+    // blend consumes R0 directly.
+    uint32_t reads = k.final_abcd || k.final_efg
+        ? SignedReads(k.final_abcd) | SignedReads(k.final_efg >> 8)
+        : 1u << 12;
+    for (uint32_t i = count; i > 0;) {
+        --i;
+        masks[i] = reads;
+        reads |= SignedReads(k.rgb_in[i]) | SignedReads(k.a_in[i]);
+        // Mux can select using the low bit of R0.a after byte conversion.
+        if ((k.rgb_out[i] | k.a_out[i]) & (4u << 12)) reads |= 1u << 12;
+    }
+
+    // Lighting computes sat(max(R1,0) * V0 + clamp(C0 * V0,-1,1)).
+    // C0 is an unsigned color. For negative V0 both summands are
+    // nonpositive, so saturating the product early still gives zero.
+    // For nonnegative V0 the two clamps agree. Only apply this when
+    // the sum is saturated and the next multiply replaces R0 before
+    // anything else can read the original product (including R0.b).
+    auto reads_blue = [](uint32_t inputs) {
+        for (; inputs; inputs >>= 8) {
+            In in = ParseIn(inputs);
+            if (!in.chan && (in.reg == 12 || in.reg == 14)) return true;
+        }
+        return false;
+    };
+    if (count >= 4 && !(masks[2] & (1u << 13)) &&
+        k.rgb_in[0] == 0xC1C40000 && k.rgb_out[0] == 0xC0 &&  // R0 = C0 * V0
+        k.rgb_in[1] == 0x4A4B0000 && k.rgb_out[1] == 0x20D0 &&  // R1 = dot(T2,T3)
+        k.rgb_in[2] == 0x0DC420CC && k.rgb_out[2] == 0xD00 &&  // R1 = R1 * V0 + R0
+        k.rgb_in[3] == 0x0DC80000 && k.rgb_out[3] == 0x100C0 &&  // R0 = 2 * R1 * T0
+        !reads_blue(k.a_in[1]) && !reads_blue(k.a_in[2]) && !reads_blue(k.a_in[3]))
+        masks[0] &= ~(1u << 12);
+}
+
 struct Ps {
     const PixelKey& k;
     int stage = 0;
     std::string e, f;  // final combiner E F for EF_PROD
     bool clamp_sum = false, inv_v1 = false, inv_r0 = false;
     std::string code;
+    // R0.rgb and R1 start at zero. R0.a can come from the texture shader.
+    // Track writes separately for RGB and alpha, including blue-to-alpha.
+    uint32_t unit_rgb = (1u << 12) | (1u << 13), unit_alpha = 1u << 13;
+
+    void TrackOutputs(uint32_t rgb, uint32_t alpha, uint32_t signed_outputs) {
+        auto written = [](uint32_t out) {
+            return (1u << (out & 15)) | (1u << ((out >> 4) & 15)) | (1u << ((out >> 8) & 15));
+        };
+        uint32_t colors = written(rgb), alphas = written(alpha);
+        if (rgb & (0x80u << 12)) alphas |= 1u << ((rgb >> 4) & 15);
+        if (rgb & (0x40u << 12)) alphas |= 1u << (rgb & 15);
+        // Only V0, V1, T0..T3 and R0..R1 are writable.
+        constexpr uint32_t writable = 0x3F30;
+        unit_rgb = (unit_rgb & ~colors) | (writable & colors & ~signed_outputs);
+        unit_alpha = (unit_alpha & ~alphas) | (writable & alphas & ~signed_outputs);
+    }
 
     std::string Var(uint32_t reg) {
         uint32_t flags = k.count >> 8;  // PS_COMBINERCOUNT flags: 0x10 unique C0 per stage, 0x100 unique C1
@@ -300,16 +367,17 @@ struct Ps {
         std::string r = Var(in.reg);
         if (!alpha) r += in.chan ? ".aaa" : ".rgb";
         else r += in.chan ? ".a" : ".b";
+        bool unit = (in.chan ? unit_alpha : unit_rgb) & (1u << in.reg);
+        if (in.mod >= 0xC0) return in.mod == 0xC0 ? r : "-" + r;
+        if (in.mod == 0x20) return "(1.0 - " + (unit ? r : "sat(" + r + ")") + ")";
+        if (!unit) r = "max(" + r + ", 0.0)";
         switch (in.mod) {
             // PS_INPUTMAPPING
-            case 0x00: return "max(" + r + ", 0.0)";
-            case 0x20: return "(1.0 - sat(" + r + "))";
-            case 0x40: return "(2.0 * max(" + r + ", 0.0) - 1.0)";
-            case 0x60: return "(-2.0 * max(" + r + ", 0.0) + 1.0)";
-            case 0x80: return "(max(" + r + ", 0.0) - 0.5)";
-            case 0xA0: return "(-max(" + r + ", 0.0) + 0.5)";
-            case 0xC0: return r;
-            default: return "-" + r;
+            case 0x40: return "(2.0 * " + r + " - 1.0)";
+            case 0x60: return "(-2.0 * " + r + " + 1.0)";
+            case 0x80: return "(" + r + " - 0.5)";
+            case 0xA0: return "(-" + r + " + 0.5)";
+            default: return r;
         }
     }
 
@@ -340,7 +408,7 @@ struct Ps {
     }
 
     // rgb and alpha halves read the registers before either writes, so the writes come back to the caller
-    std::string Stage(uint32_t inputs, uint32_t output, bool alpha) {
+    std::string Stage(uint32_t inputs, uint32_t output, bool alpha, uint32_t signed_outputs) {
         In d = ParseIn(inputs & 0xFF), c = ParseIn((inputs >> 8) & 0xFF), b = ParseIn((inputs >> 16) & 0xFF),
            a = ParseIn(inputs >> 24);
         // fl: 1 cd dot, 2 ab dot, 4 mux, 0x38 mapping, 0x40 and 0x80 blue to alpha
@@ -352,13 +420,19 @@ struct Ps {
         std::string ab = (fl & 2) ? "dot(" + A + ", " + B + ")" : "(" + A + " * " + B + ")";
         std::string cd = (fl & 1) ? "dot(" + C + ", " + D + ")" : "(" + C + " * " + D + ")";
         uint32_t map = fl & 0x38;
-        code += F("%s ab%s = clamp(%s(%s), -1.0, 1.0);\n", T, n, T, Map(ab, map).c_str());
-        code += F("%s cd%s = clamp(%s(%s), -1.0, 1.0);\n", T, n, T, Map(cd, map).c_str());
+        auto emit = [&](uint32_t dst, const char* name, const std::string& value) {
+            if (!Dest(dst)) return;
+            bool keep_sign = (signed_outputs & (1u << dst)) != 0;
+            code += F(keep_sign ? "%s %s%s = clamp(%s(%s), -1.0, 1.0);\n" : "%s %s%s = sat(%s(%s));\n",
+                      T, name, n, T, Map(value, map).c_str());
+        };
+        emit(ab_dst, "ab", ab);
+        emit(cd_dst, "cd", cd);
         std::string sum = (fl & 4) ? F("((%s) ? %s(%s) : %s(%s))",
                                        ((k.count >> 8) & 1) ? "r0.a >= 0.5" : "(uint(r0.a * 255.0) & 1u) == 1u", T,
                                        cd.c_str(), T, ab.c_str())
                                    : "(" + ab + " + " + cd + ")";
-        code += F("%s ms%s = clamp(%s(%s), -1.0, 1.0);\n", T, n, T, Map(sum, map).c_str());
+        emit(sum_dst, "ms", sum);
         std::string post;
         if (const char* r = Dest(ab_dst)) {
             post += F("%s.%s = ab%s;\n", r, m, n);
@@ -424,6 +498,7 @@ std::string TexFetch(const PixelKey& k, int i) {
     const std::string tc = F("tc%d", i);
     const char* q = tc.c_str();
     std::string norm = (t.rect ? F(" / texsize[%d].xy", i) : "") + F(" * bumplum[%d].zw + texsize[%d].zw", i, i);
+    if (PlainTextureFlag(t, kTexIdentityUV)) norm.clear();
     auto put = [&](const std::string& v) { return F("vec4 t%d = %s;\n", i, v.c_str()); };
     // dpN, or dpNn for stage N + 1's product taken early
     auto dp = [&](int n, int coord, uint32_t map, uint32_t src) {
@@ -446,7 +521,8 @@ std::string TexFetch(const PixelKey& k, int i) {
     std::string s;
     if (WideProject2d(k, i) && (t.flags & (kTexTaps | kTexShare))) {
         // its coordinates kept (wuvN) for a later stage sharing its taps (kTexShare)
-        s = F("vec2 wuv%d = %s;\n", i, Placed(t, i, F("(%s.xy / %s.w)%s", q, q, norm.c_str())).c_str());
+        std::string uv = (t.flags & kTexUnitW) ? tc + ".xy" : F("%s.xy / %s.w", q, q);
+        s = F("vec2 wuv%d = %s;\n", i, Placed(t, i, "(" + uv + ")" + norm).c_str());
         std::string fetch = Tex2d(t, i, F("wuv%d", i));
         if (i > 0 && (t.flags & kTexShare) && WideProject2d(k, 0) && (k.tex[0].flags & (kTexTaps | kTexShare)))
             return s + F("vec4 t%d;\nif (all(lessThan(abs(wuv%d - wuv0), abs(spread[0].xy) * 0.02))) t%d = t0;\nelse t%d = %s;\n", i, i,
@@ -457,7 +533,7 @@ std::string TexFetch(const PixelKey& k, int i) {
         // PS_TEXTUREMODES: 1 project2d, 2 project3d, 3 cubemap, 4 passthru, 5 clipplane, 6 and 7 bumpenvmap, 9 dot_st,
         // 0xA dot_zw, 0xD dot_str_3d, 0xE dot_str_cube, 0xF dpndnt_ar, 0x10 dpndnt_gb, 0x11 dotproduct
         case 0: return put("vec4(0.0, 0.0, 0.0, 1.0)");
-        case 1: return t.shadow ? depth("0.0") : put(sample2(F("%s.xy / %s.w", q, q)));
+        case 1: return t.shadow ? depth("0.0") : put(sample2((t.flags & kTexUnitW) ? tc + ".xy" : F("%s.xy / %s.w", q, q)));
         case 2: return t.shadow ? depth(F("%s.z / %s.w", q, q)) : put(sample3(F("%s.xyz / %s.w", q, q)));
         case 3: return put(sample3(tc + ".xyz"));
         case 4: return put(tc);
@@ -663,6 +739,35 @@ std::string VsHelpers() {
     return g_rcp_clamp ? clamped : plain;
 }
 
+uint8_t UnitTextureW(const std::vector<uint32_t>& prog) {
+    // See kVsPrologue and VertexProgramGlsl. Any potential output write
+    // to W disqualifies the stage, regardless of opcode or source.
+    unsigned mask = 15;
+    for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
+        Tok k{&prog[n]};
+        unsigned out = k.f(3, 3, 4);
+        if (k.f(3, 11, 1) && k.f(3, 12, 1) && out >= 9 && out <= 12) mask &= ~(1u << (out - 9));
+        if (k.f(3, 0, 1)) break;
+    }
+    return uint8_t(mask);
+}
+
+void SpecializeTexture(PixelKey& k, unsigned i, bool unit_w, bool identity_uv, bool unorm) {
+    TexInfo& t = k.tex[i];
+    if (!k.programmable || k.quad || t.shadow) return;
+    unsigned mode = (k.tex_modes >> (5 * i)) & 31;
+    if (unit_w && mode == 1 && t.kind == kTex2D) t.flags |= kTexUnitW;
+    if (t.flags & kTexWide) return;  // the high bits encode the tap count
+    if (mode == 1 && t.kind == kTex2D) {
+        if (identity_uv && !t.rect && !(t.flags & kTexPart)) t.flags |= kTexIdentityUV;
+    } else if (mode != 3 || t.kind != kTexCube) {
+        // Passthrough coordinates, dot products and dependent reads may
+        // contain signed values even if the bound image is normalized.
+        return;
+    }
+    if (unorm) t.flags |= kTexUnorm;
+}
+
 std::string VertexProgramGlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode, bool quad) {
     std::string s = kCommon;
     s += VsOutputs(quad);
@@ -858,12 +963,21 @@ layout(location = 0) out vec4 o_color;
         uint32_t mode0 = k.tex_modes & 0x1F;
         body += F("vec4 r0 = vec4(0.0, 0.0, 0.0, %s), r1 = vec4(0.0);\n", mode0 ? "t0.a" : "1.0");
         Ps ps{k};
+        for (int i = 0; i < 4; ++i) {
+            if (PlainTextureFlag(k.tex[i], kTexUnorm)) {
+                ps.unit_rgb |= 1u << (8 + i);
+                ps.unit_alpha |= 1u << (8 + i);
+            }
+        }
         uint32_t n = std::min<uint32_t>(k.count & 0xFF, 8);
+        uint32_t signed_outputs[8];
+        SignedOutputs(k, n, signed_outputs);
         for (uint32_t st = 0; st < n; st++) {
             ps.stage = int(st);
             ps.code += "{\n";
-            std::string wc = ps.Stage(k.rgb_in[st], k.rgb_out[st], false);
-            std::string wa = ps.Stage(k.a_in[st], k.a_out[st], true);
+            std::string wc = ps.Stage(k.rgb_in[st], k.rgb_out[st], false, signed_outputs[st]);
+            std::string wa = ps.Stage(k.a_in[st], k.a_out[st], true, signed_outputs[st]);
+            ps.TrackOutputs(k.rgb_out[st], k.a_out[st], signed_outputs[st]);
             ps.code += wc + wa + "}\n";
         }
         body += ps.code;

@@ -35,7 +35,7 @@ constexpr Def kDefs[kCount] = {
     {"Zcull", "CT_ZCULL", 0, 1, false, false, "depth/stencil cull (queue rebuilt)"},
     {"RCP clamp", "CT_RCP_CLAMP", 0, 1, false, false, "VS 1/x clamped (VS recompiled)"},
     {"Render scale", "CT_DYN_RES", 0, 2, false, false, "dynamic, or fixed 1.0 / 0.75"},
-    {"Light barriers", "CT_LIGHT_BARRIERS", 0, 2, false, false, "0 full, 1 light, 2 + 3D fb copy"},
+    {"Light barriers", "CT_LIGHT_BARRIERS", 0, 3, false, false, "0 full, 1 light, 2 + 3D fb, 3 small color"},
     {"3D fb copy", "CT_FB_DRAW", 0, 1, false, false, "feedback copy: 3D draw, else 2D blit"},
     {"Glow taps", "CT_GLOW_TAPS", 0, 8, false, false, "0 = as many as cover it"},
     {"Glow shrink", "CT_GLOW_FAST", 0, 2, false, false, "0 loop, 1 unrolled, 2 + shared taps"},

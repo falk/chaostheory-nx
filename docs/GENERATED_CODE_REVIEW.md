@@ -262,6 +262,26 @@ The NRO completed the Lighthouse emulator mission and exited normally at
 `gcc-1B4077-validation.json` records source, build, binary and test-output hashes.
 This smoke check does not establish target coverage or a frame-time improvement.
 
+A 2026-10-30 recheck of the exact current prepared candidate shows that earlier
+recompiler fixes have already removed much of that old stack-access gap.
+For its current `0x1B4077` body, the preserved Clang object has 9,269 instructions,
+256 explicit SP/FP memory instructions and 154 calls. Recompiling that exact
+body with GCC O2 gives 9,141, 197 and 154 respectively. The old 670-to-202
+comparison must not be presented as the remaining improvement available in
+the current build. These are still static counts, not frame-time gains.
+Current-body source identity and disassembly are under
+`out/compiler-gamepath-20261030/`. A fresh 256-trial AArch64 differential run
+of that exact body produced 190 matching usable trials, zero differences and
+66 memory-limit exclusions. Input/NaN normalization and stubbed-callee limits
+still apply. The isolated linked candidate shares the original hot-unit dispatch
+cache, maps both public and implementation symbols to GCC, and discards the
+old body. No normal compiler default was changed; frame-time benefit remains
+unproven. A subsequent unsampled NVIDIA pair measured 28.76 FPS baseline and
+28.90 FPS candidate, with active title wall time slightly worse for GCC
+(16.74 to 16.89 ms). This is within observed host/run variation and does not
+establish a speedup. Both completed Lighthouse normally. The isolated candidate
+and evidence remain archived; it was not adopted as the normal compiler path.
+
 The broader BLACK compiler probe encountered a GCC 16 internal compiler error
 at the inline dispatch fallback in both selected translation units (39 and 53).
 Disabling sibling-call optimization does not avoid it. This probe establishes
@@ -461,3 +481,36 @@ The selected SC3 NRO (`out/acyclic-barrier-sc3-build/chaostheory.nro`) also
 completes the isolated Lighthouse emulator smoke check, exiting normally at
 151.037 seconds without a fatal exception or guest trace. No hardware gain or
 BLACK full-game validation follows from this check.
+
+
+## Hardware-profile-selected register retention (2026-10-30)
+
+The Switch Lite profile identifies object-processing callers 0x00238C00 and
+0x0023644D. The existing, previously validated call_keep_gprs option is now
+selected for those two callers in config/sc3.toml. This applies an existing
+optimization selectively; it is not a new SDK policy. Unknown virtual calls
+retain full synchronization and no MSVC ABI assumption is added. Proven
+unchanged GPR locals avoid redundant reloads after summarized calls. Inputs,
+written registers, guest stack effects and ESP synchronization remain intact.
+
+Regenerating without the option reproduces every function body used in the
+hardware run. Enabling it changes exactly the selected two generated bodies.
+Clang 21.1.8/Cortex-A57/O2 gives 1608 -> 1585 and 2329 -> 2249 instructions;
+SP/FP memory operations fall 146 -> 130 and 182 -> 166; call counts unchanged.
+The two functions pass 504 AArch64 recorder-callee trials, with zero differences
+and eight timeout exclusions; both have usable coverage. The existing policy
+synthetic test passes ASan/UBSan. Tests do not establish universal equivalence
+or hardware speed. No frame-time improvement is yet claimed.
+
+Artifacts, generated diffs, scope, assembly, validation and matched hardware
+instructions: out/call-context-20261030/. The hardware candidate also contains
+the NEON coordinate change; use out/neon-coords-20261030/hardware-test as the
+baseline to isolate this retention selection. Keep sampling off for timing.
+
+Correction: that first smoke and the hardware candidate-4 run used a
+mispackaged NRO identical to the NEON baseline; they did not test retention.
+The local cached-build wrapper copied immutable generated objects with fresh
+timestamps, suppressing recompilation. build-verified.sh preserves timestamps.
+The corrected final NRO differs from baseline and its final ELF contains the
+expected selected-caller assembly. Differential tests above remain valid, but
+corrected-candidate full-game and hardware speed validation are still pending.

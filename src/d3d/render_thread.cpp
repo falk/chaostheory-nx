@@ -27,6 +27,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "core/diag.h"
@@ -59,7 +60,16 @@ constexpr uint32_t kSlotBytes = 4 + kHeaderBytes;  // the guest header, its byte
 
 enum class WaitFor : uint8_t { ReadBack, Resource, Fence, Flush, Copy, Frame, Count };
 
-enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport };
+enum class Op : uint8_t { State, DrawRun, Draw, Clear, Copy, Present, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport };
+
+// A raw draw always has a state delta. Store both in one record and
+// reference consecutive records with a single command in the batch.
+struct DrawRecord {
+    uint32_t data, size;
+    int32_t vs, ps;
+    uint32_t prim, start, count, indices;
+};
+static_assert(sizeof(DrawRecord) == 32);
 
 struct Cmd {
     Op op;
@@ -84,6 +94,16 @@ public:
     size_t size() const { return n_; }
     const uint8_t* data() const { return p_.get(); }
     void clear() { n_ = 0; }
+#ifdef __SWITCH__
+    // Reserve the worst case once. The writer advances dst over actual records.
+    template <class Writer>
+    void AppendRecords(size_t limit, Writer write) {
+        if (n_ + limit > cap_) Reserve(n_ + limit);
+        uint8_t* dst = p_.get() + n_;
+        write(dst);
+        n_ = size_t(dst - p_.get());
+    }
+#endif
     // n more bytes at the end, not initialised
     uint8_t* Grow(size_t n) {
         if (n_ + n > cap_) Reserve(n_ + n);
@@ -107,6 +127,8 @@ private:
 struct Batch {
     uint64_t id = 0;
     std::vector<Cmd> cmds;
+    std::vector<DrawRecord> draws;
+    unsigned folded = 0;  // commands saved, to preserve the original submission boundaries
     Bytes bytes;
     std::vector<std::shared_ptr<VertexShader>> vs;
     std::vector<std::shared_ptr<PixelShader>> ps;
@@ -136,21 +158,90 @@ bool SameHeader(const uint8_t* a, const uint8_t* b) {
     return ((ax[0] ^ bx[0]) | (ax[1] ^ bx[1]) | uint64_t(at ^ bt)) == 0;
 }
 
-// bytes of the simple render states from method first to method last
-size_t SimpleBytes(uint32_t first, uint32_t last) { return size_t(last - first) + sizeof(uint32_t); }
+constexpr Range kRawRanges[] = {
+    {offsetof(State, simple) + kMAlphaTestEnable, kMDepthOffset + 4 - kMAlphaTestEnable},
+    {offsetof(State, simple) + kMPsConstant0, kMPsAlphaOutputs - kMPsConstant0},
+    {offsetof(State, simple) + kMPsFinalConstant0, kMPsFinalConstant1 + 4 - kMPsFinalConstant0},
+    {offsetof(State, rs), offsetof(State, textures) - offsetof(State, rs)},
+    {offsetof(State, index_buffer), offsetof(State, vs) - offsetof(State, index_buffer)},
+    {offsetof(State, scissor_count), offsetof(State, transforms) - offsetof(State, scissor_count)},
+    {offsetof(State, light_enable), sizeof(State) - offsetof(State, light_enable)},
+};
+constexpr Range kRawConstants{offsetof(State, vsc), offsetof(State, rt) - offsetof(State, vsc)};
+
 std::vector<Range> StateRanges() {
-    static const State s;
-    return {
-        {At(s, &s.simple[kMAlphaTestEnable >> 2]), SimpleBytes(kMAlphaTestEnable, kMDepthOffset)},
-        {At(s, &s.simple[kMPsConstant0 >> 2]), SimpleBytes(kMPsConstant0, kMPsAlphaOutputs - 4)},
-        {At(s, &s.simple[kMPsFinalConstant0 >> 2]), SimpleBytes(kMPsFinalConstant0, kMPsFinalConstant1)},
-        {At(s, &s.rs), At(s, &s.textures) - At(s, &s.rs)},
-        {At(s, &s.index_buffer), At(s, &s.vs) - At(s, &s.index_buffer)},
-        {At(s, &s.vsc), At(s, &s.rt) - At(s, &s.vsc)},
-        {At(s, &s.scissor_count), At(s, &s.transforms) - At(s, &s.scissor_count)},
-        {At(s, &s.light_enable), sizeof(State) - At(s, &s.light_enable)},
-    };
+    std::vector<Range> ranges(std::begin(kRawRanges), std::end(kRawRanges));
+    ranges.insert(ranges.begin() + 5, kRawConstants);
+    return ranges;
 }
+
+#ifdef __SWITCH__
+// The ordinary state ranges are disjoint. Constants and fixed-function
+// transforms use separate dirty masks and are emitted independently.
+constexpr size_t Capacity(Range r) {
+    return r.len + 8 * ((r.off % kStatePiece + r.len + kStatePiece - 1) / kStatePiece);
+}
+constexpr size_t kRawCapacity = [] {
+    size_t bytes = 0;
+    for (auto r : kRawRanges) bytes += Capacity(r);
+    return bytes;
+}();
+
+template <size_t N>
+inline void RawRecord(uint8_t*& dst, const uint8_t* now, size_t offset) {
+    const uint32_t header[] = {uint32_t(offset), N};
+    std::memcpy(dst, header, 8);
+    std::memcpy(dst + 8, now + offset, N);
+    dst += 8 + N;
+}
+
+// Each range has at most two partial pieces. Emit those with constant
+// lengths and scan only the set bits for the full interior pieces.
+template <Range R>
+inline void RawRange(uint8_t*& dst, const uint8_t* now, const uint64_t* marked, size_t& count) {
+    constexpr size_t first = R.off / kStatePiece, last = (R.off + R.len - 1) / kStatePiece;
+    static_assert(first / 64 == last / 64 && R.len != 0);
+    constexpr uint64_t mask = (~0ull << (first % 64)) & (~0ull >> (63 - last % 64));
+    uint64_t bits = marked[first / 64] & mask;
+    if (!bits) return;
+    if constexpr (first == last) {
+        RawRecord<R.len>(dst, now, R.off);
+        count += R.len;
+    } else {
+        constexpr size_t lead = R.off % kStatePiece;
+        constexpr size_t tail = (R.off + R.len) % kStatePiece;
+        if constexpr (lead) {
+            constexpr uint64_t start = 1ull << (first % 64);
+            if (bits & start) {
+                RawRecord<kStatePiece - lead>(dst, now, R.off);
+                count += kStatePiece - lead;
+            }
+            bits &= ~start;
+        }
+        if constexpr (tail) {
+            constexpr uint64_t end = 1ull << (last % 64);
+            if (bits & end) {
+                RawRecord<tail>(dst, now, last * kStatePiece);
+                count += tail;
+            }
+            bits &= ~end;
+        }
+        while (bits) {
+            size_t piece = first / 64 * 64 + __builtin_ctzll(bits);
+            RawRecord<kStatePiece>(dst, now, piece * kStatePiece);
+            count += kStatePiece;
+            bits &= bits - 1;
+        }
+    }
+}
+
+template <size_t... I>
+inline size_t RawPieces(uint8_t*& dst, const uint8_t* now, const uint64_t* marked, std::index_sequence<I...>) {
+    size_t count = 0;
+    (RawRange<kRawRanges[I]>(dst, now, marked, count), ...);
+    return count;
+}
+#endif
 
 // the fixed function vertex state: transforms, material and lights, read by draws without a vertex program only, so
 // sent with those (a vertex program draw leaves them as last sent; the next fixed function draw sends what changed)
@@ -334,20 +425,40 @@ public:
         // the headers SendState looks up are the resources the draw reads: their use is set on the same lookup
         const bool fused = !old_capture_ && ring_;
         use_headers_ = fused;
-        SendState(s, true);
+        DrawRecord draw;
+        SendState(s, true, raw_ ? &draw : nullptr);
         use_headers_ = false;
         state_ns_ += Ns(t);
         draws_++;
-        Cmd c{Op::Draw};
-        c.a = prim;
-        c.b = start;
-        c.c = count;
+        uint32_t offset = UINT32_MAX;  // Put returns a four-byte aligned offset, including zero
         if (indices) {
-            c.d = 1;
-            c.data = Put(indices, size_t(count) * 2);
+            offset = Put(indices, size_t(count) * 2);
             index_bytes_ += size_t(count) * 2;
         }
-        cur_->cmds.push_back(c);
+        if (raw_) {
+            draw.prim = prim;
+            draw.start = start;
+            draw.count = count;
+            draw.indices = offset;
+            if (cur_->cmds.empty() || cur_->cmds.back().op != Op::DrawRun) {
+                Cmd run{Op::DrawRun};
+                run.a = uint32_t(cur_->draws.size());
+                cur_->cmds.push_back(run);
+                ++cur_->folded;
+            } else {
+                cur_->folded += 2;
+            }
+            ++cur_->cmds.back().b;
+            cur_->draws.push_back(draw);
+        } else {
+            Cmd c{Op::Draw};
+            c.a = prim;
+            c.b = start;
+            c.c = count;
+            c.d = indices != nullptr;
+            if (indices) c.data = offset;
+            cur_->cmds.push_back(c);
+        }
         if (!fused) {
             for (uint32_t tex : s.textures) Use(tex);
             for (uint32_t pal : s.palettes) Use(pal);
@@ -356,7 +467,7 @@ public:
             Use(s.zs.header);
         }
         Written(s.rt);
-        if (cur_->cmds.size() >= kBatchCommands) Submit();
+        if (cur_->cmds.size() + cur_->folded >= kBatchCommands) Submit();
         uint64_t ns = Ns(t);
         capture_ns_ += ns;
         draw_ns_ += ns;
@@ -702,10 +813,33 @@ private:
         if (off < end) Delta(sent + off, now + off, end - off);
     }
 
+    // Reserve all full records for this mask together. Each copy has a
+    // constant size and the same offset/length header as Emit. Ranges
+    // are disjoint, so partial pieces can follow the full ones.
+    void EmitFull(const uint8_t* now, size_t base, uint64_t mask) {
+        static_assert(kStatePiece == kConstPiece);
+        if (!mask) return;
+        constexpr size_t stride = 8 + kStatePiece;
+        uint8_t* dst = cur_->bytes.Grow(stride * __builtin_popcountll(mask));
+        do {
+            size_t off = base + __builtin_ctzll(mask) * kStatePiece;
+            uint32_t header[2] = {uint32_t(off), kStatePiece};
+            std::memcpy(dst, header, 8);
+            std::memcpy(dst + 8, now + off, kStatePiece);
+            dst += stride;
+        } while ((mask &= mask - 1) != 0);
+    }
+
     // the constant range's pieces d3d8.cpp marked written (const_dirty.h); every 1024th time the whole range is
     // compared too, and a change nothing marked is logged
     void SendConstants(const uint8_t* now, const Range& r) {
         uint64_t dirty = Take(g_const_dirty);
+        if (raw_) {
+            size_t full = r.len / kConstPiece;
+            uint64_t mask = full >= 64 ? ~0ull : (1ull << full) - 1;
+            EmitFull(now, r.off, dirty & mask);
+            dirty &= ~mask;
+        }
         const uint8_t* sent = reinterpret_cast<const uint8_t*>(&sent_);
         for (; dirty; dirty &= dirty - 1) {
             size_t off = r.off + size_t(__builtin_ctzll(dirty)) * kConstPiece;
@@ -752,6 +886,7 @@ private:
     };
     struct Pieces {
         uint64_t mask[kStateWords] = {};
+        uint64_t full[kStateWords] = {};
         std::vector<Piece> piece = std::vector<Piece>(kStateWords * 64);
     };
     static bool MakePieces(const std::vector<Range>& ranges, size_t skip, Pieces& p) {
@@ -765,6 +900,7 @@ private:
                 q.off[q.n] = uint32_t(a);
                 q.len[q.n] = uint32_t(n);
                 q.n++;
+                if (n == kStatePiece) p.full[piece / 64] |= 1ull << (piece % 64);
                 p.mask[piece / 64] |= 1ull << (piece % 64);
             }
         }
@@ -775,7 +911,15 @@ private:
     void SendPieces(const uint8_t* now, const uint64_t* marked, const Pieces& p) {
         const uint8_t* sent = reinterpret_cast<const uint8_t*>(&sent_);
         for (size_t w = 0; w < kStateWords; w++) {
-            for (uint64_t m = marked[w] & p.mask[w]; m; m &= m - 1) {
+            uint64_t bits = marked[w] & p.mask[w];
+            if (!bits) continue;
+            if (raw) {
+                uint64_t full = bits & p.full[w];
+                compared_ += kStatePiece * __builtin_popcountll(full);
+                EmitFull(now, w * 64 * kStatePiece, full);
+                bits &= ~full;
+            }
+            for (uint64_t m = bits; m; m &= m - 1) {
                 const Piece& q = p.piece[w * 64 + size_t(__builtin_ctzll(m))];
                 for (uint32_t k = 0; k < q.n; k++) {
                     size_t a = q.off[k], n = q.len[k];
@@ -819,7 +963,7 @@ private:
 
     // what changed since the last command: the marked pieces of the plain data, every 1024th time all of it compared
     // too (a change nothing marked is logged)
-    void SendState(const State& s, bool fixed = false) {
+    void SendState(const State& s, bool fixed = false, DrawRecord* draw = nullptr) {
         const uint8_t* now = reinterpret_cast<const uint8_t*>(&s);
         Cmd c{Op::State};
         size_t first = cur_->bytes.size();
@@ -835,7 +979,13 @@ private:
         bool all = !verify_ && !(++state_checks_ % 1024);
         if (raw_) {
             SendConstants(now, ranges_[const_range_]);
+#ifdef __SWITCH__
+            cur_->bytes.AppendRecords(kRawCapacity, [&](uint8_t*& dst) {
+                compared_ += RawPieces(dst, now, marked, std::make_index_sequence<std::size(kRawRanges)>{});
+            });
+#else
             SendPieces<true>(now, marked, state_pieces_);
+#endif
             if (send_fixed) {
                 SendPieces<true>(now, fixed_marked_, fixed_pieces_);
                 std::fill(std::begin(fixed_marked_), std::end(fixed_marked_), 0);
@@ -852,7 +1002,14 @@ private:
             c.data = uint32_t(first);
             c.size = uint32_t(cur_->bytes.size() - first);
             state_bytes_ += c.size;
-            cur_->cmds.push_back(c);
+            if (draw) {
+                draw->data = c.data;
+                draw->size = c.size;
+                draw->vs = c.vs;
+                draw->ps = c.ps;
+            } else {
+                cur_->cmds.push_back(c);
+            }
             return;
         }
         if (!old_capture_) {
@@ -919,6 +1076,39 @@ private:
     // headers are the resources it reads: their use is set here
     void SendResources(const State& s) {
         const uint8_t* now = reinterpret_cast<const uint8_t*>(&s);
+#ifdef __SWITCH__
+        // Fold four groups of stream pointers and the texture and palette arrays into
+        // disjoint slot bits. The odd words in each stream are strides.
+        static_assert(sizeof(State::Stream) == 8 && offsetof(State::Stream, vb) == 0);
+        const uint32x4_t bits = {1, 2, 4, 8};
+        auto present = [](uint32x4_t x) { return vtstq_u32(x, x); };
+        auto streams = [&](unsigned i) {
+            uint32x4_t pair[2];
+            std::memcpy(pair, s.streams.data() + i, sizeof(pair));
+            return present(vuzp1q_u32(pair[0], pair[1]));
+        };
+        uint32x4_t v = present(vld1q_u32(s.textures.data())) & bits;
+        v |= present(vld1q_u32(s.palettes.data())) & (bits << 4);
+        v |= streams(0) & (bits << 8);
+        v |= streams(4) & (bits << 12);
+        v |= streams(8) & (bits << 16);
+        v |= streams(12) & (bits << 20);
+        uint32_t mask = vaddvq_u32(v) | (uint32_t(s.rt.header != 0) << 24) | (uint32_t(s.zs.header != 0) << 25);
+        // Reserve all three records together and keep the same wire format.
+        constexpr uint32_t bindings = offsetof(State, textures), targets = offsetof(State, rt);
+        constexpr uint32_t bindingBytes = offsetof(State, index_buffer) - bindings;
+        constexpr uint32_t targetBytes = 2 * sizeof(Surface);
+        uint32_t n = uint32_t(__builtin_popcount(mask));
+        header_lookups_ += n;
+        uint8_t* to = cur_->bytes.Grow(28 + bindingBytes + targetBytes + n * kSlotBytes);
+        const uint32_t first[] = {bindings, bindingBytes}, second[] = {targets, targetBytes};
+        std::memcpy(to, first, 8);
+        std::memcpy(to + 8, now + bindings, bindingBytes);
+        to += 8 + bindingBytes;
+        std::memcpy(to, second, 8);
+        std::memcpy(to + 8, now + targets, targetBytes);
+        to += 8 + targetBytes;
+#else
         Emit(now, At(s, &s.textures), At(s, &s.index_buffer) - At(s, &s.textures));
         Emit(now, At(s, &s.rt), 2 * sizeof(Surface));
         uint32_t keys[kSlots];
@@ -934,13 +1124,19 @@ private:
         uint32_t n = uint32_t(__builtin_popcount(mask));
         header_lookups_ += n;
         uint8_t* to = cur_->bytes.Grow(12 + n * kSlotBytes);
+#endif
         uint32_t head[3] = {kHeaders, 4 + n * kSlotBytes, mask};
         std::memcpy(to, head, 12);
         to += 12;
         const uint64_t id = cur_->id;
         for (; mask; mask &= mask - 1, to += kSlotBytes) {
             const uint32_t slot = uint32_t(__builtin_ctz(mask));
+#ifdef __SWITCH__
+            uint32_t header;
+            std::memcpy(&header, now + slot_off_[slot], sizeof(header));
+#else
             uint32_t header = keys[slot];
+#endif
             const uint8_t* g = static_cast<const uint8_t*>(kernel::HostPtr(header));
             std::memcpy(to, &header, 4);
             // vertex buffer, index buffer and palette headers are 12 bytes (Header)
@@ -1063,7 +1259,8 @@ private:
     uint64_t Submit() {
         uint64_t id = cur_->id;
         // taken before the hand-over: the render thread may run the batch and clear it as soon as it is queued
-        const size_t bytes = cur_->bytes.size() + cur_->cmds.size() * sizeof(Cmd);
+        const size_t bytes = cur_->bytes.size() + cur_->cmds.size() * sizeof(Cmd) +
+                             cur_->draws.size() * sizeof(DrawRecord);
         bool wake;
         Batch* next = nullptr;
         {
@@ -1167,6 +1364,8 @@ private:
             batch_frame_[b->id & (kFrameRing - 1)].store(presents_run_.load(), std::memory_order_release);
             for (const Cmd& c : b->cmds) Execute(*b, c);
             uint64_t id = b->id;
+            b->draws.clear();
+            b->folded = 0;
             b->cmds.clear();
             b->bytes.clear();
             b->vs.clear();
@@ -1183,15 +1382,25 @@ private:
         done_cv_.notify_all();
     }
 
+    template <class T>
+    void ApplyState(Batch& b, const T& c) {
+        Apply(b.bytes.data() + c.data, c.size);
+        if (c.vs >= 0) state_.vs = std::move(b.vs[size_t(c.vs)]);
+        if (c.ps >= 0) state_.ps = std::move(b.ps[size_t(c.ps)]);
+    }
+
     void Execute(Batch& b, const Cmd& c) {
         const uint8_t* data = b.bytes.data() + c.data;
         switch (c.op) {
-            case Op::State: {
-                Apply(data, c.size);
-                if (c.vs >= 0) state_.vs = std::move(b.vs[size_t(c.vs)]);
-                if (c.ps >= 0) state_.ps = std::move(b.ps[size_t(c.ps)]);
+            case Op::DrawRun:
+                for (uint32_t i = c.a; i < c.a + c.b; ++i) {
+                    const DrawRecord& draw = b.draws[i];
+                    ApplyState(b, draw);
+                    const uint8_t* indices = draw.indices == UINT32_MAX ? nullptr : b.bytes.data() + draw.indices;
+                    inner_->Draw(state_, draw.prim, draw.start, draw.count, indices);
+                }
                 break;
-            }
+            case Op::State: ApplyState(b, c); break;
             case Op::Draw: inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr); break;
             case Op::Clear: inner_->Clear(state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
             case Op::Copy: inner_->Copy(c.s1, c.s2, c.a, c.b, c.c); break;
