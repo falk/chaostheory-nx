@@ -6,12 +6,13 @@ address push. Their sample share is NOT a measurement of removable overhead.
 """
 import argparse
 from collections import Counter
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+
+from profile_hash import file_sha256
 
 
 def guest_anchors(text):
@@ -219,7 +220,7 @@ def main():
                     break
             if path not in tables:
                 tables[path] = region_table(path)
-                source_hashes[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+                source_hashes[str(path)] = file_sha256(path)
             table = tables[path]
             row = table[line] if line < len(table) else None
             expected = re.search(r'(sub_[0-9A-F]{8})', function)
@@ -245,8 +246,8 @@ def main():
         details.append({'pc': pc, 'samples': n, 'category': category, 'function': name, 'location': location,
                         'guest': guest, 'guest_mnemonic': mnemonic, 'guest_operands': operands,
                         'arm_mnemonic': native, 'arm_operands': native_args, 'memory_operand_class': memory})
-    result = {'elf': str(a.elf.resolve()), 'elf_sha256': hashlib.sha256(a.elf.read_bytes()).hexdigest(),
-              'log_sha256': hashlib.sha256(a.log.read_bytes()).hexdigest(), 'matching_guest_function_anchors': len(logged),
+    result = {'elf': str(a.elf.resolve()), 'elf_sha256': file_sha256(a.elf),
+              'log_sha256': file_sha256(a.log), 'matching_guest_function_anchors': len(logged),
               'binary_identity': 'layout matches logged anchors; historical log has no binary hash',
               'epoch': end['epoch'], 'start_seconds': start['seconds'] if start else None, 'end_seconds': end['seconds'],
               'samples': total, 'categories': dict(categories),

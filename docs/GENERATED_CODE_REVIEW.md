@@ -514,3 +514,318 @@ timestamps, suppressing recompilation. build-verified.sh preserves timestamps.
 The corrected final NRO differs from baseline and its final ELF contains the
 expected selected-caller assembly. Differential tests above remain valid, but
 corrected-candidate full-game and hardware speed validation are still pending.
+
+## Recompiler comparison for the Switch Lite
+
+The repository pins SDK `cfd5e33` through CMake and Docker. The local
+`sdk` checkout was on `d5e0949`. The Lite measurements used a separate
+SDK snapshot in `out/nxlink/sdk`. The first two generators ignore several
+keys that the Lite generator implements. Copying the benchmark TOML into
+a standard checkout does not reproduce its code. Check for the hot
+partitions, `x86_recomp_summaries.txt`, and the reported count of
+summarised call sites. The section build reported 86,900 across SC3.
+
+### ARM64 comparison
+
+All three generators recovered 30,600 functions from the same SC3
+executable. For the two standard builds, extract the functions by
+address and group them in the same order as the Lite generator's
+14 hot partitions. Compile all three with their respective runtime
+headers and the Cortex-A57 Clang options from `switch/build.sh`.
+Count instructions inside the 1,344 translated function bodies in
+the relocatable objects, including bodies that can be overridden
+when linked. The last three rows each disable one Lite option,
+keeping the rest enabled. The Lite configuration used `disp_fold`,
+`icall_cache`, `call_summaries`, `flag_liveness`, `rep_inline`,
+static x87 stacks, the SC3 hot list and a native scan of `src`.
+It did not use `call_keep_gprs` or the retired ESP transform.
+
+| Generator | Instructions | Loads/stores via SP or X29 | Other loads/stores |
+| --- | ---: | ---: | ---: |
+| Pinned SDK | 477,624 | 9,204 | 206,592 |
+| Local shared SDK | 477,624 | 9,204 | 206,592 |
+| Lite section build | 451,324 | 16,066 | 185,181 |
+| Disable displacement folding | 473,581 | 16,278 | 189,643 |
+| Disable indirect call cache | 455,083 | 16,276 | 192,815 |
+| Disable call summaries | 454,621 | 10,186 | 193,390 |
+
+The biggest static difference comes from folding base-plus-displacement
+address calculations into ARM64 loads and stores. The Lite generator
+already applies this. In `tools/recomp/codegen_emit.cpp`, the
+`PromoteRegs` call synchronization logic uses direct callee summaries
+to keep untouched values local. This can move traffic to the host
+stack. With summaries enabled, 389 functions gained stack accesses
+and 162 gained total memory instructions. Stack accesses using Q
+registers rose from 513 to 4,306. These are counts of instructions
+present in the object, independent of how often the game executes them.
+
+### Which costs appear on hardware
+
+The older `tripdeep` capture used a different build with extra passes.
+Of 15,271 game thread samples, only 11 landed on Q-register accesses
+through SP or X29. This gives little support for pursuing vector spills
+in isolation. Guest register context accesses accounted for 1,756
+samples, explicit host stack accesses for 751, and probable guest
+stack or frame accesses for 1,434. The last group uses ESP/EBP operands
+or push, pop, call and return instructions and can include ordinary data.
+These disjoint classifications give 3,941 samples across 823 functions.
+At the capture's 21.87 ms mean elapsed frame time they represent about
+5.64 ms of exposure. This includes indispensable work, waits and
+sampling effects. It is not a forecast of savings.
+
+Of those 3,941 samples, 3,096 fall in entry, return or call regions.
+The next architectural test should measure a group of connected
+callers and callees that can keep guest registers live across internal
+edges. Count transitions back to the full context at native hooks,
+unknown targets, exceptional exits and visible guest state boundaries.
+Preserve guest stack stores unless their effects are proved unobservable.
+Measure these transitions and the resulting ARM spills before scaling
+up. The previous ECX/EAX experiment retained context stores, and the
+combined LLVM build did not establish a hardware gain.
+
+BLACK uses a similar Cortex-A57 O2 build. Crimson Skies adds ThinLTO,
+optional sample profiles and an x87 precision shortcut. SC3's older
+capture had just 46 FCVT/FCSEL samples attributed to x87 instructions.
+Removing precision handling would also require proving the control
+word permits it. Neither the static comparison nor the old samples
+establish an FPS improvement.
+
+The local audit scripts and reports are in `out/goal720/recompaudit/`
+under `partition.py`, `compile.sh`, `ablate.sh`, `report.py`,
+`spills.py` and `sample.py`.
+
+### Three generators on the Switch Lite
+
+Each generator translated the full Chaos Theory executable. All three
+builds used the same 60 host objects, Cortex-A57 Clang O2 settings and
+scripted inputs. The section renderer was off (`CT_SECTION=0`). The
+pinned and shared SDKs produced 133 byte-identical generated files.
+The only differences in their NROs were two copies of the 20-byte GNU
+build ID. Their timing difference measures variation between launches.
+
+The Lite ran at 1020 MHz CPU, 460.8 MHz GPU and 1600 MHz memory, with
+fixed 1280×720 rendering and 4× anisotropic filtering. Each 81-second
+launch opened Lighthouse and held the starting view without turning.
+Use complete reporting intervals within seconds 36–76. CPU columns
+measure thread CPU time per frame. GPU time overlaps CPU work.
+
+| Launch order | Frames | FPS | Game CPU ms | Render CPU ms | GPU ms | Draws/frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Optimized Lite | 1,885 | 49.19 | 19.74 | 11.62 | 18.38 | 706.1 |
+| Pinned cfd5e33 | 1,826 | 47.48 | 20.45 | 11.88 | 18.41 | 707.2 |
+| Shared d5e0949 | 1,815 | 47.34 | 20.61 | 12.01 | 18.43 | 708.0 |
+| Optimized Lite after loader restart | 1,893 | 49.34 | 19.71 | 11.52 | 18.42 | 705.4 |
+
+No shaders compiled during the measured intervals. Pooling frames and
+elapsed time gives 47.41 FPS for the two standard builds and 49.27 FPS
+for optimized Lite (+3.9%). Game CPU time fell by 0.81 ms per frame.
+As a cross-check, giving equal weight to the three rounded draw counts
+seen in every launch (705, 708 and 709) gives 47.49 versus 49.14 FPS
+and a 0.76 ms game CPU saving. This compares the combined generator
+settings and code layout in one stationary scene.
+
+The optimized build still exceeds the 16.67 ms budget by 3.06 ms on
+the game thread and 1.73 ms on the GPU. These costs overlap. The gain
+is already included in benchmarks using the optimized Lite generator.
+
+Local checks in `out/goal720/recompaudit/` are `identity.py`,
+`compare.py` and `matched.py`. The four launch directories are
+`sdklite1`, `sdkpin1`, `sdkshared1` and `sdklite2` under `out/goal720/`.
+
+### Passing guest registers between hot functions
+
+The [SDK fork](https://github.com/falk/XboxXBERecomp/tree/f0efb0ad8b5c9fdd7b1df23ea550834e855d9c53)
+now implements register passing in the generator. Follow the
+[SDK instructions](https://github.com/falk/XboxXBERecomp/blob/f0efb0ad8b5c9fdd7b1df23ea550834e855d9c53/tools/recomp/LIVE_GPRS.md)
+to create a weak-alias manifest and verify the resulting binary. The
+SDK excludes the exception frame at 0x002B6170. The earlier overlay
+could read stale ESP while setting up that frame. Its local sources are
+archived under `out/goal720/alive/archived-overlay/`.
+
+The following measurements are historical results from the overlay.
+It passed ESP and up to three more guest registers (EAX, ECX, EDX) as
+ARM64 arguments. A result of at most 16 bytes carries updated values
+back in X0/X1. The transform keeps guest return-address pushes and the
+public context entry.
+
+The measured build redirects 2,416 sites to 608 private entries. Across
+1,334 linked hot bodies, non-stack memory instructions fell from 184,002
+to 178,953. Stack accesses rose from 16,003 to 16,112. Public wrappers
+add 32,404 bytes outside those counts. The 60 host objects and 129
+remaining generated objects matched the optimized Lite baseline.
+
+Using the same fixed 720p Lighthouse protocol above, the new sequence
+was prototype, baseline, prototype. All three measured windows had zero
+shader compilations and averaged within one draw per frame of each other.
+
+| Launch | Frames | FPS | Game CPU ms | Render CPU ms | GPU ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| alive1 | 1,964 | 51.22 | 18.81 | 11.69 | 18.49 |
+| sdklite3 | 1,898 | 49.45 | 19.63 | 11.54 | 18.28 |
+| alive2 | 1,966 | 51.24 | 18.86 | 11.68 | 18.48 |
+
+Pooling all three optimized baseline launches gives 49.33 FPS and
+19.69 ms of game CPU time. The two prototype runs give 51.23 FPS
+and 18.84 ms (+3.9% FPS and 0.85 ms saved). Against the intervening
+launch alone the gain is 3.6% and 0.79 ms. The result includes code
+layout changes. Only the stationary opening was measured on hardware.
+The synthetic differential test covers nested calls, public entries
+and a native callback. Other levels and exceptional exits remain untested.
+The normal build remains unchanged. Local comparison and reproduction
+scripts are in `out/goal720/alive/` under `check.py` and `repro.sh`.
+
+### Consolidated SDK verification
+
+The generator on `falk/XboxXBERecomp` branch `switch-recompiler` at
+`f0efb0a` reproduced the 148 optimized SC3 output files with private
+register passing disabled. With it enabled, the generator selected 607
+entries and 2,415 direct calls. Both the gameplay ELF and the timed
+build passed the weak-alias check. The standalone SDK build reproduced
+the timed translation byte for byte.
+
+| Fixed 720p Lighthouse | Frames | FPS | Game CPU ms | GPU ms |
+| --- | ---: | ---: | ---: | ---: |
+| forklite1 | 1,916 | 50.00 | 19.34 | 18.29 |
+| forklite2 after loader restart | 1,928 | 50.26 | 19.29 | 18.28 |
+
+The pooled result was 50.13 FPS and 19.31 ms game CPU, compared with
+49.33 FPS and 19.69 ms in the earlier optimized baseline. This is a
+1.6% increase across builds. The earlier overlay's 51.23 FPS did not
+repeat. The builds also differ in runtime and code layout, so the gap
+cannot be attributed to excluding a single exception frame.
+
+BLACK linked using the fork. Crimson Skies linked using the generator
+and the port runtime from b93b1da. Its linker warned about the exception
+stack size. The final ELF contains the 64 KiB requested by the port.
+Neither game was tested on hardware in this comparison. Local reports
+and build logs are in `out/goal720/consolidate/`.
+
+### Checking the prototype timing gap
+
+The third run of the original overlay used the same SHA-256 as both
+earlier runs. Its game CPU time rose from 18.84 to 19.37 ms while GPU
+time fell from 18.48 to 18.44 ms. The same binary varied by more than
+the apparent 1.10 FPS loss across builds. The logs do not establish
+why the CPU timing changed.
+
+| Same loader session, in launch order | FPS | Game CPU ms | GPU ms | Draws/frame |
+| --- | ---: | ---: | ---: | ---: |
+| Fork (forklite2) | 50.26 | 19.29 | 18.28 | 704.89 |
+| Fork with 48 bytes of padding (pad48run) | 50.11 | 19.27 | 18.37 | 704.52 |
+| Overlay with only the ESP read fixed (espfixrun) | 50.40 | 19.17 | 18.33 | 704.74 |
+| Original overlay (alive3) | 49.84 | 19.37 | 18.44 | 705.57 |
+
+Padding restored the addresses of 424 private entries displaced by
+48 bytes. The ESP-only fix retained all 608 private addresses. Neither
+test reproduced 51.23 FPS. Use approximately 50 FPS for this view until
+interleaved runs across loader restarts establish a narrower estimate.
+The controls remain local in `out/goal720/`. No padding or exception
+handling change was applied to the fork.
+
+## Compiler experiments on the Lite
+
+The following measurements include experimental builds. The standard
+build remains O2. Optional ThinLTO and sample-profile builds were tested
+separately on Lighthouse and are archived outside the build scripts.
+
+### Chaos Theory at 720p with Keep Alive
+
+The last Lite fork run above needs about 2.62 ms less game CPU time and
+1.61 ms less GPU time to reach 16.67 ms on each side. The two budgets
+overlap. A compiler change alone would still leave GPU work to do.
+
+The following are static AArch64 instruction counts for 1,334 hot bodies
+from linked builds. Each body counts once, excluding public wrappers for
+private calls. All builds passed the 607 private target checks and kept
+the same public alias bindings. Stack counts use SP or x29 as the base.
+Loads and stores include those stack instructions.
+
+| Generated code | Instructions | Loads and stores | Stack | Calls |
+| --- | ---: | ---: | ---: | ---: |
+| O2 | 449,291 | 195,073 | 16,119 | 9,718 |
+| O2 with sample PGO | 448,090 | 198,913 | 22,247 | 9,379 |
+| O2 with filtered samples | 450,155 | 194,524 | 15,057 | 9,736 |
+
+The full profile used 8,490 mapped samples from the earlier Lite mission.
+The filtered profile retained 140 functions where full PGO reduced code
+size without increasing stack instructions, other memory instructions
+or calls. Recompiling the 14 hot partitions also changed unselected
+functions. For example, sub_001B4077 had 533 stack instructions at O2,
+922 with full PGO and 152 with filtered samples despite being absent
+from that last profile. Only seven of its 141 historical samples had an
+explicit host stack or frame pointer memory operand. The historical ELF
+matched logged anchors but the log lacked a binary hash.
+
+The larger lead is shared entry and return code. Of 762 samples with
+explicit SP or FP memory operands in generated regions, 608 were at entry
+and 124 at return. Check those paths in a fresh Keep Alive capture before
+changing the calling convention. These counts cannot predict frame times.
+Local build artifacts and disassembly counts are under `out/lto57/ct/`.
+
+### SSX 3 as a comparison
+
+SSX 3 uses a separate C generator. Its GCC build reserves AArch64 registers
+for guest state across generated code and the runtime. In isolated O3
+compiles of 20 generated functions from the race profile, enabling this
+removed 6,251 thread pointer helper calls. Total load/store instructions
+went from 50,793 to 50,856 as stack traffic increased. The excerpts
+matched 15 of 20 full object function sizes exactly. The existing Switch
+objects accounted for all 32 sampled guest symbols, including 12 native
+overrides excluded from the isolated comparison. Chaos Theory already
+passes its context by reference, so the helper savings do not transfer
+directly. Keep the two runtime conventions separate.
+
+### Targeted private calls on Chaos Theory
+
+SDK commit `eb26040` adds optional `live_inline_edges`. The experiment
+uses Keep Alive at O2, keeps frame pointers, and enables neither PGO nor
+ThinLTO. In the first 200-frame direct-call capture, select pairs with
+at least 50 calls per frame and a private callee of at most 128 linked
+ARM64 instructions. These thresholds are experimental.
+
+The SDK selected 336 sites across 149 pairs. Linked disassembly showed
+337 branches between these pairs in the control and three in the
+candidate. 148 pairs disappeared completely. Those pairs accounted for
+36,045 and 36,033 calls per frame in the two historical windows. Of
+these, 12,191 and 12,160 targeted bodies with static SP or x29 accesses.
+The old counters include previously inlined sites. Both control and
+candidate were checked independently for present-day branch targets.
+These are estimates of coverage, not fresh execution counts.
+
+| Matched hot bodies | Instructions | Stack | Other loads and stores | Calls |
+| --- | ---: | ---: | ---: | ---: |
+| Keep Alive O2 | 449,291 | 16,119 | 178,954 | 9,718 |
+| Selected calls inlined | 459,318 | 15,702 | 183,361 | 9,622 |
+
+The linked text grew by 40,192 bytes. Cloned code includes calls made
+by the callees. All 607 private targets verified and all 30,365 public
+alias bindings matched. The default generation matched the control
+byte for byte. GCC and Clang each passed 2,560 synthetic comparisons.
+An isolated host check compared 28 translated leaves across 256 inputs
+each, including guest context and a 64-byte guest stack window.
+
+Local files are in `out/lto57/entry/` (edge list, configuration and
+checks) and `out/lto57/ct/{liveO2,entry}/` (linked binaries).
+
+#### Switch Lite Lighthouse comparison
+
+Each 81-second launch used the same three scripted inputs and the same
+loader session. The hold covers complete reporting intervals between
+36 and 76 seconds, about 38.4 seconds per run. All four holds rendered
+at 1280×720 with no shader compilations. The Lite reported CPU 1020 MHz,
+GPU 460.8 MHz and memory 1600 MHz. Sampling was off.
+
+| Launch order | FPS | Game CPU ms | GPU ms | Draws/frame |
+| --- | ---: | ---: | ---: | ---: |
+| B1 selected calls | 51.069 | 18.936 | 18.342 | 704.36 |
+| A1 Keep Alive | 49.888 | 19.368 | 18.461 | 705.31 |
+| A2 Keep Alive | 50.223 | 19.279 | 18.506 | 704.68 |
+| B2 selected calls | 51.005 | 18.937 | 18.348 | 704.47 |
+
+The two-run means improved by 0.981 FPS (1.96%) and 0.387 ms of game
+CPU time. The 60 FPS budget still requires 2.27 ms less game CPU time
+and 1.68 ms less GPU time on overlapping paths. The small GPU timing
+difference cannot be attributed to the compiler from these runs.
+Keep this as a Chaos Theory candidate pending testing in other scenes.
+The SDK option remains off by default. Local logs, binary hashes and
+the comparison script are in `out/lto57/entry/hw/`.

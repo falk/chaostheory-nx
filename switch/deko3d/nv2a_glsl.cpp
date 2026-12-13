@@ -1,4 +1,5 @@
 #include "nv2a_glsl.h"
+#include "constant_runs.h"
 
 #include <cstdlib>
 #include <algorithm>
@@ -766,6 +767,25 @@ void SpecializeTexture(PixelKey& k, unsigned i, bool unit_w, bool identity_uv, b
         return;
     }
     if (unorm) t.flags |= kTexUnorm;
+}
+
+uint64_t VertexConstantBlocks(const std::vector<uint32_t>& prog) {
+    uint64_t blocks = 0;
+    for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
+        Tok k{&prog[n]};
+        // Match Src, MacExpr and IluExpr. Both mux 0 and 3 emit a constant.
+        auto constant = [](unsigned mux) { return mux == 0 || mux == 3; };
+        unsigned mac = k.f(1, 21, 4), ilu = k.f(1, 25, 3);
+        if ((mac && constant(k.f(2, 26, 2))) ||
+            (mac && mac != 1 && mac != 3 && mac != 13 && constant(k.f(2, 11, 2))) ||
+            ((ilu || mac == 3 || mac == 4) && constant(k.f(3, 28, 2)))) {
+            unsigned reg = k.f(1, 13, 8);
+            if (k.f(3, 1, 1) || reg >= 192) return kAllVertexBlocks;
+            blocks |= 1ull << (reg / kVertexBlockRegs);
+        }
+        if (k.f(3, 0, 1)) break;
+    }
+    return blocks;
 }
 
 std::string VertexProgramGlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode, bool quad) {

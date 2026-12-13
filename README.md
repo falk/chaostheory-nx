@@ -6,6 +6,8 @@ It is built on [Xbox XBE Recomp](https://github.com/TGP482/XboxXBE-Recomp), the 
 
 The Switch build uses [falk/XboxXBERecomp](https://github.com/falk/XboxXBERecomp) at the commit in `switch/tools/recompiler.cmake`. Run `switch/recomp.sh` again after changing the pin.
 
+The build uses the [SDK fork](https://github.com/falk/XboxXBERecomp) pinned in `switch/tools/recompiler.cmake`.
+
 > [!NOTE]
 > This project does not include any game files. You need the files from your own legally acquired copy of the game, the **USA** release.
 
@@ -60,6 +62,7 @@ You can put lines of the form `NAME=value` in `sdmc:/switch/chaostheory/env.txt`
 | `CT_DYN_RES=<0.75-1>` | A fixed render scale in place of the dynamic one (which goes down to 0.75 when the GPU is busy) |
 | `CT_FB_DRAW=0` | The copy of a render target that a draw samples while drawing into it (the glow's up steps, the glow composite onto the scene, full screen effects reading the scene) blitted by the 2D engine, as before, rather than drawn by the 3D engine; the barriers around it are the same either way (a GPU time A/B switch; the picture stays the same) |
 | `CT_LIGHT_BARRIERS` | Mode 3 (single-player default) orders 3D access to square BGRA8 images of 16, 32, 64, 128 or 256 pixels per side with a fragment barrier and texture cache invalidation. Mode 0 uses full barriers. Mode 1 uses fragment barriers for all 3D hazards. Mode 2 also forces 3D feedback copies. Copy engine and blit hazards always use full barriers. |
+| `CT_ALL_CONSTANTS=1` | Compare the full vertex and draw constant buffers on every draw for visual and timing comparisons. The default skips blocks the shader cannot read. |
 | `CT_UNUSED_STAGES=1` | Textures of stages the pixel shader does not read are uploaded, checked and copied as before, rather than left unbound (an A/B switch for rendering bugs) |
 | `CT_ANISO=<1-16>` | Anisotropic filtering forced on mipmapped textures, default 4; 1 leaves the game's filtering (a GPU time A/B switch, changes the picture) |
 | `CT_GLOW_TAPS=<1-8>` | At most this many taps per axis where a pass shrinks the upscaled scene (the glow's first step, 3 by default at 720p and 540p); 2 is about twice as fast there (a GPU time A/B switch, changes the glow) |

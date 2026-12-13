@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Summarize CT_CPU_DIAG service counters inside an explicit steady-scene window."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import re
+
+from profile_hash import file_sha256
 
 STAMP = re.compile(r'\[\s*(\d+\.\d+)\] \[(?:info|warn|error)\]')
 CPU = re.compile(r'CPU service (\w+) (.*)')
@@ -79,7 +80,7 @@ def main():
     parser.add_argument('--json', type=Path)
     args = parser.parse_args()
     result = summarize(args.log.read_text(errors='replace'), args.start, args.end)
-    result['log_sha256'] = hashlib.sha256(args.log.read_bytes()).hexdigest()
+    result['log_sha256'] = file_sha256(args.log)
     text = json.dumps(result, indent=2) + '\n'
     if args.json:
         args.json.write_text(text)

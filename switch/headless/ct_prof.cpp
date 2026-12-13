@@ -33,6 +33,7 @@
 #include "xdk/hle.h"
 #include "xdk/layout.h"
 #include "profile_chains.h"
+#include "profile_symbols.h"
 
 extern "C" void ct_prof_anchor() {}
 extern "C" int __system_argc;
@@ -46,19 +47,14 @@ bool g_callchains = false;
 constexpr uint32_t kSwapCount = SYM(D3D_Device) + XDK_CDevice_SwapCount;
 constexpr uint32_t kNone = 0xFFFFFFFFu;
 
-struct Sym {
-    uint32_t start;
-    const char* name;
-};
-
+using ct::profile::Sym;
 std::vector<Sym> g_syms;
 std::vector<char> g_names;
 uint64_t g_text = 0, g_text_size = 0;
 
 uint32_t Off(uint64_t pc) { return pc >= g_text && pc < g_text + g_text_size ? uint32_t(pc - g_text) : kNone; }
 
-// chaostheory.sym: "BSYM", count, the anchor's offset, then count (start, name offset) pairs and the names; the copy in
-// the NRO's romfs (build.sh puts it there) always matches the build, the SD card's is the fallback
+// Prefer the matching RomFS table, with a legacy SD fallback.
 void LoadSyms() {
     FILE* f = nullptr;
     if (R_SUCCEEDED(romfsInit())) f = std::fopen("romfs:/chaostheory.sym", "rb");
@@ -67,33 +63,14 @@ void LoadSyms() {
         LOGW("prof: no chaostheory.sym, counting by text offset");
         return;
     }
-    uint32_t hdr[3] = {};
-    std::vector<uint32_t> pairs;
-    bool ok = std::fread(hdr, 4, 3, f) == 3 && hdr[0] == 0x4D595342u;
-    uint32_t anchor = Off(reinterpret_cast<uint64_t>(&ct_prof_anchor));
-    if (ok && hdr[2] != anchor) {
-        LOGW("prof: chaostheory.sym is of another build (anchor %X, this build %X)", hdr[2], anchor);
-        ok = false;
-    }
-    if (ok) {
-        pairs.resize(size_t(hdr[1]) * 2);
-        ok = std::fread(pairs.data(), 4, pairs.size(), f) == pairs.size();
-    }
-    if (ok) {
-        long here = std::ftell(f);
-        std::fseek(f, 0, SEEK_END);
-        long end = std::ftell(f);
-        std::fseek(f, here, SEEK_SET);
-        g_names.resize(size_t(end - here) + 1);
-        ok = std::fread(g_names.data(), 1, size_t(end - here), f) == size_t(end - here);
-    }
+    bool ok = ct::profile::ReadSymbols(f, Off(reinterpret_cast<uint64_t>(&ct_prof_anchor)), g_syms, g_names);
     std::fclose(f);
     if (!ok) {
-        LOGW("prof: chaostheory.sym unreadable, counting by text offset");
+        std::vector<Sym>().swap(g_syms);
+        std::vector<char>().swap(g_names);
+        LOGW("prof: unreadable or mismatched chaostheory.sym, counting by text offset");
         return;
     }
-    g_syms.reserve(hdr[1]);
-    for (uint32_t i = 0; i < hdr[1]; i++) g_syms.push_back({pairs[i * 2], g_names.data() + pairs[i * 2 + 1]});
     LOGI("prof: %zu symbols", g_syms.size());
 }
 
@@ -108,19 +85,18 @@ uint32_t FuncOf(uint32_t off) {
 const char* NameOf(uint32_t start) {
     if (start == kNone) return "(outside the module: svc stubs, other)";
     auto it = std::lower_bound(g_syms.begin(), g_syms.end(), start, [](const Sym& s, uint32_t o) { return s.start < o; });
-    return it != g_syms.end() && it->start == start ? it->name : "?";
+    return it != g_syms.end() && it->start == start ? g_names.data() + it->name_offset : "?";
 }
 
 using Map = std::unordered_map<uint32_t, uint32_t>;
 
 struct Counts {
     uint64_t samples = 0;
-    Map self, incl, pcs;
+    Map self, incl;
     void Clear() {
         samples = 0;
         self.clear();
         incl.clear();
-        pcs.clear();
     }
 };
 
@@ -128,6 +104,7 @@ struct Target {
     uint32_t id;
     Handle handle;
     uint64_t stack_lo = 0, stack_hi = 0;
+    Map pcs;  // only the cumulative report needs instruction offsets
     Counts total, window, frame;  // the whole run, the last 10 s, the current frame (game thread)
     ct::profile::Chains chains{};
     uint64_t chains_start_sample = 0;
@@ -147,9 +124,8 @@ void StackOf(Target& t, uint64_t sp) {
     }
 }
 
-void Count(Counts& c, uint32_t pc, uint32_t self, const uint32_t* funcs, int n) {
+void Count(Counts& c, uint32_t self, const uint32_t* funcs, int n) {
     c.samples++;
-    c.pcs[pc == kNone ? pc : pc & ~3u]++;
     c.self[self]++;
     for (int i = 0; i < n; i++) c.incl[funcs[i]]++;
 }
@@ -211,9 +187,10 @@ bool Sample(Target& t, bool per_frame) {
         funcs[nf++] = f;
     }
     if (g_callchains) t.chains.Add(ordered, size_t(n));
-    Count(t.total, pc, self, funcs, nf);
-    Count(t.window, pc, self, funcs, nf);
-    if (per_frame) Count(t.frame, pc, self, funcs, nf);
+    t.pcs[pc == kNone ? pc : pc & ~3u]++;
+    Count(t.total, self, funcs, nf);
+    Count(t.window, self, funcs, nf);
+    if (per_frame) Count(t.frame, self, funcs, nf);
     return true;
 }
 
@@ -249,39 +226,15 @@ void WriteTable(std::vector<Target>& targets) {
         };
         stream('S', t.total.self);
         stream('I', t.total.incl);
-        stream('P', t.total.pcs);
+        stream('P', t.pcs);
         if (g_callchains) {
             LOGI("profchains: begin thread=%X start=%llu end=%llu accepted=%llu dropped=%llu paths=%zu",
                  t.id, (unsigned long long)t.chains_start_sample, (unsigned long long)t.total.samples,
                  (unsigned long long)t.chains.accepted,
                  (unsigned long long)t.chains.dropped, t.chains.paths.size());
-            unsigned path_id = 0;
-            for (const auto& [path, samples] : t.chains.paths) {
-                std::string key;
-                for (uint32_t address : path) {
-                    char word[16];
-                    std::snprintf(word, sizeof(word), "%s%X", key.empty() ? "" : ",", address);
-                    key += word;
-                }
-                if (key.size() <= 384) {
-                    LOGI("profchains: C %s %llu", key.c_str(), (unsigned long long)samples);
-                } else {
-                    // OutputDebugString transports may truncate at 1 KiB even
-                    // though our logger accepts more. Fragment deep paths.
-                    LOGI("profchains: B id=%u samples=%llu nodes=%zu", path_id,
-                         (unsigned long long)samples, path.size());
-                    for (size_t first = 0; first < path.size(); first += 40) {
-                        std::string part;
-                        for (size_t i = first; i < std::min(first + 40, path.size()); ++i) {
-                            char word[16];
-                            std::snprintf(word, sizeof(word), "%s%X", part.empty() ? "" : ",", path[i]);
-                            part += word;
-                        }
-                        LOGI("profchains: F id=%u at=%zu path=%s", path_id, first, part.c_str());
-                    }
-                    LOGI("profchains: Z id=%u", path_id++);
-                }
-            }
+            t.chains.Write([](unsigned seq, const char* data) {
+                LOGI("profchains: D %u %s.", seq, data);
+            });
             LOGI("profchains: end thread=%X", t.id);
             t.chains.Clear(); // loading paths cannot consume the gameplay interval's capacity
             t.chains_start_sample = t.total.samples;
@@ -363,7 +316,7 @@ void Run(void*) {
         }
         Target* game = nullptr;
         for (Target& t : targets) {
-            Sample(t, t.id == 0x14);
+            Sample(t, t.id == 0x14 && fr.slow_logged < 8);
             if (t.id == 0x14) game = &t;
         }
         // the frame ends when the device's swap count moves (the Swap on the game thread)

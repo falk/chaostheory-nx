@@ -55,6 +55,8 @@ static_assert(((kTexPart | kTexShare | kTexTaps | (7 << kTexTapsShift)) & kTexWi
 extern bool g_rcp_clamp;
 
 // a vertex program, regs the v registers the draw supplies, decode per register as gpu::Assembled::decode
+// One bit per group of kVertexBlockRegs. Relative addressing can reach any block.
+uint64_t VertexConstantBlocks(const std::vector<uint32_t>& program);
 uint8_t UnitTextureW(const std::vector<uint32_t>& program);
 void SpecializeTexture(PixelKey& key, unsigned stage, bool unit_w, bool identity_uv, bool unorm);
 std::string VertexProgramGlsl(const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode, bool quad);

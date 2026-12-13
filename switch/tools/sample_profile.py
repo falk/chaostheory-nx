@@ -14,6 +14,8 @@ import json
 from pathlib import Path
 import re
 
+from profile_hash import file_sha256
+
 
 def definitions(text):
     ranges, current = [], None
@@ -91,13 +93,13 @@ def main():
     parser.add_argument('--manifest', type=Path, required=True)
     args = parser.parse_args()
     data = json.loads(args.regions.read_text())
-    if hashlib.sha256(args.elf.read_bytes()).hexdigest() != data['elf_sha256']:
+    if file_sha256(args.elf) != data['elf_sha256']:
         parser.error('ELF hash differs from the region report')
     try:
         profile, manifest = convert(data)
     except (ValueError, OSError) as error:
         parser.error(str(error))
-    manifest['regions_sha256'] = hashlib.sha256(args.regions.read_bytes()).hexdigest()
+    manifest['regions_sha256'] = file_sha256(args.regions)
     manifest['profile_sha256'] = hashlib.sha256(profile.encode()).hexdigest()
     args.output.write_text(profile)
     args.manifest.write_text(json.dumps(manifest, indent=2) + '\n')

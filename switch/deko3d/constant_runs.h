@@ -1,4 +1,5 @@
 #pragma once
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #ifdef __aarch64__
@@ -39,6 +40,28 @@ void ChangedConstantRuns(const void* shadow, const void* now, uint32_t bytes, bo
         while (end < regs && end - r < 64 && !(valid && !std::memcmp(sh + end * 16, nw + end * 16, 16))) ++end;
         emit(r * 16, (end - r) * 16);
         r = end;
+    }
+}
+
+constexpr unsigned kVertexBlockRegs = 4;
+constexpr uint64_t kAllVertexBlocks = (1ull << (192 / kVertexBlockRegs)) - 1;
+
+// Compare only contiguous groups the shader can read. A skipped group keeps
+// its old GPU shadow until a later shader actually needs it.
+template<class Emit>
+void ChangedVertexRuns(const void* shadow, const void* now, uint64_t blocks, bool valid, Emit emit) {
+    constexpr uint32_t bytes = 192 * 16;
+    if (!valid || blocks == kAllVertexBlocks) {
+        ChangedConstantRuns(shadow, now, bytes, valid, emit);
+        return;
+    }
+    while (blocks) {
+        unsigned first = std::countr_zero(blocks);
+        unsigned count = std::countr_one(blocks >> first);
+        uint32_t off = first * kVertexBlockRegs * 16;
+        ChangedConstantRuns(static_cast<const uint8_t*>(shadow) + off, static_cast<const uint8_t*>(now) + off,
+                            count * kVertexBlockRegs * 16, true, [&](uint32_t pos, uint32_t n) { emit(off + pos, n); });
+        blocks &= ~((1ull << (first + count)) - 1);
     }
 }
 } // namespace gpu::dk

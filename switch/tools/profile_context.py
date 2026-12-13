@@ -3,12 +3,13 @@
 import argparse
 from collections import Counter
 import csv
-import hashlib
 import html
 import json
 from pathlib import Path
 import re
 import subprocess
+
+from profile_hash import file_sha256
 
 from prof_regions import guest_anchors, read_snapshots
 
@@ -96,8 +97,8 @@ def main():
     ]
     result = dict(samples=n, epoch=end['epoch'], start_seconds=start['seconds'],
                   end_seconds=end['seconds'], matching_guest_anchors=len(anchors),
-                  log_sha256=hashlib.sha256(a.log.read_bytes()).hexdigest(),
-                  elf_sha256=hashlib.sha256(a.elf.read_bytes()).hexdigest(),
+                  log_sha256=file_sha256(a.log),
+                  elf_sha256=file_sha256(a.elf),
                   functions=rows, later_rolling_windows=later, limitations=limits)
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out/'context.json').write_text(json.dumps(result, indent=2)+'\n')

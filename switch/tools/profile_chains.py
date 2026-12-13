@@ -13,6 +13,8 @@ import re
 import subprocess
 import xml.etree.ElementTree as ET
 
+from profile_hash import file_sha256
+
 
 def parse(text, thread=0x14):
     blocks, current, epoch, last_end = [], None, 0, 0
@@ -20,6 +22,7 @@ def parse(text, thread=0x14):
         m = re.search(r'profchains: begin thread=([0-9A-F]+) start=(\d+) end=(\d+) accepted=(\d+) dropped=(\d+) paths=(\d+)', line)
         if m:
             tid, start, end, accepted, dropped, paths = int(m[1], 16), *map(int, m.groups()[1:])
+            seq, tail, previous = 0, "", ()
             current = None
             if tid != thread:
                 continue
@@ -31,6 +34,27 @@ def parse(text, thread=0x14):
             current = dict(start=start, end=end, accepted=accepted, dropped=dropped,
                            expected_paths=paths, paths={}, fragments={}, epoch=epoch,
                            logged_seconds=float(stamp[1]) if stamp else None)
+            continue
+        if current is None or 'profchains:' not in line:
+            continue
+        if 'profchains: D ' in line:
+            m = re.search(r'profchains: D (\d+) ([0-9a-f,;]+[,;])\.$', line)
+            if not m or int(m[1]) != seq:
+                raise ValueError('invalid or out-of-order chain data')
+            seq += 1
+            *records, tail = (tail + m[2]).split(';')
+            if len(tail) > 2400:
+                raise ValueError('oversized chain record')
+            for record in records:
+                keep, count, *suffix = (int(x, 16) for x in record.split(','))
+                if (keep > len(previous) or not suffix or keep + len(suffix) > 258 or
+                        not count or any(x > 0xffffffff for x in suffix)):
+                    raise ValueError('invalid chain suffix')
+                key = previous[:keep] + tuple(suffix)
+                if key <= previous or key in current['paths']:
+                    raise ValueError('unordered or duplicate chain row')
+                current['paths'][key] = count
+                previous = key
             continue
         m = re.search(r'profchains: C ([0-9A-F,]+) (\d+)', line)
         if m and current is not None:
@@ -70,7 +94,7 @@ def parse(text, thread=0x14):
         if m and current is not None:
             if int(m[1], 16) != thread:
                 raise ValueError('chain end has wrong thread')
-            if current['fragments'] or len(current['paths']) != current['expected_paths'] or sum(current['paths'].values()) != current['accepted']:
+            if tail or current['fragments'] or len(current['paths']) != current['expected_paths'] or sum(current['paths'].values()) != current['accepted']:
                 raise ValueError('incomplete chain export')
             blocks.append(current)
             last_end = current['end']
@@ -175,8 +199,8 @@ def main():
     svg(paths, names, a.out/'flamegraph.svg')
     metadata = dict(samples=total, paths=len(paths), matching_anchors=len(anchors),
         intervals=[{k:v for k,v in b.items() if k not in ('paths','fragments')} for b in blocks],
-        elf_sha256=hashlib.sha256(a.elf.read_bytes()).hexdigest(),
-        log_sha256=hashlib.sha256(a.log.read_bytes()).hexdigest(),
+        elf_sha256=file_sha256(a.elf),
+        log_sha256=file_sha256(a.log),
         limits=['Weights are sampled symbol paths, not instructions, cycles, calls or loop iterations.',
                 'Adjacent duplicate symbols collapse; recursive depth is not exact.',
                 'Native frame pointers, LR, inlining and tail calls limit unwinding fidelity.',

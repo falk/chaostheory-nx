@@ -18,13 +18,6 @@ GEN=${GEN:-$REPO/generated/$IMAGE}
 # the NRO is named as app::kGame.images names the image's executable (src/common/game_info.cpp)
 NAME=$([ "$IMAGE" = sc3 ] && echo chaostheory || echo default)
 [ -f "$GEN/x86_func_mapping.cpp" ] || { echo "no generated code in $GEN: run switch/recomp.sh"; exit 1; }
-# The SC3 section hook is linked even when capture is disabled at runtime.
-# Reject stale call summaries here, before the SDK startup check on console.
-if [ "$IMAGE" = sc3 ] && [ "${RENDER_THREAD:-1}" = 1 ] &&
-   grep -Eq '\{[[:space:]]*sub_0027363C[[:space:]]*,[[:space:]]*__imp__sub_0027363C[[:space:]]*,' "$GEN/x86_func_mapping.cpp"; then
-    echo "stale call summary for sub_0027363C in $GEN. Regenerate SC3 with native_sources covering src/game/hot_section.cpp (switch/recomp.sh)." >&2
-    exit 1
-fi
 : "${DEVKITPRO:?devkitPro is needed}"
 UAM=${UAM:-$REPO/out/switch-deko/uam}
 [ -f "$UAM/libuam.a" ] || { echo "no $UAM/libuam.a: run switch/build-uam.sh"; exit 1; }
@@ -101,7 +94,13 @@ for j in "${compile_jobs[@]}"; do wait "$j" || exit 1; done
     -L"$DEVKITPRO/portlibs/switch/lib" -lavcodec -lswresample -lavutil -ldav1d -lz \
     -L"$NX/lib" -ldeko3d -lnx -o "$OUT/$NAME.elf"
 "$DEVKITPRO/tools/bin/nacptool" --create "Splinter Cell Chaos Theory" "chaostheory-nx" "0.1" "$OUT/$NAME.nacp" >/dev/null
-# the profiler's function table of this very build in the romfs (switch/headless/ct_prof.cpp reads it there)
-mkdir -p "$OUT/romfs-$NAME" && python3 "$REPO/switch/tools/prof_sym.py" "$OUT/$NAME.elf" "$OUT/romfs-$NAME/chaostheory.sym" >/dev/null
-"$DEVKITPRO/tools/bin/elf2nro" "$OUT/$NAME.elf" "$OUT/$NAME.nro" --nacp="$OUT/$NAME.nacp" --romfsdir="$OUT/romfs-$NAME" >/dev/null
+# Omit the profiler table entirely when sampling is compiled out, even
+# when the output directory contains RomFS files from a previous build.
+romfs=()
+if [ "${PROF:-1}" = 1 ]; then
+    mkdir -p "$OUT/romfs-$NAME"
+    python3 "$REPO/switch/tools/prof_sym.py" --compress "$OUT/$NAME.elf" "$OUT/romfs-$NAME/chaostheory.sym" >/dev/null
+    romfs=(--romfsdir="$OUT/romfs-$NAME")
+fi
+"$DEVKITPRO/tools/bin/elf2nro" "$OUT/$NAME.elf" "$OUT/$NAME.nro" --nacp="$OUT/$NAME.nacp" "${romfs[@]}" >/dev/null
 echo "built $OUT/$NAME.nro"

@@ -8,11 +8,12 @@ Unresolved accesses must not be counted as guest-data accesses or good code.
 import argparse
 from bisect import bisect_left, bisect_right
 from collections import Counter
-import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
+
+from profile_hash import file_sha256
 
 from arm_origins import trace
 
@@ -80,7 +81,7 @@ def main():
             p.error('--source-prefix-map requires OLD=NEW')
         source_maps.append((Path(old), Path(new)))
     data = json.loads(a.regions.read_text())
-    if hashlib.sha256(a.elf.read_bytes()).hexdigest() != data['elf_sha256']:
+    if file_sha256(a.elf) != data['elf_sha256']:
         raise ValueError('ELF hash differs from the source-region report')
     pcs = sorted(row['pc'] for row in data['pcs'] if row['category'].startswith('generated ') and
                  row['arm_mnemonic'].startswith(('ld', 'st')))
@@ -102,7 +103,7 @@ def main():
                     break
             if str(source) not in wanted_sources:
                 continue
-            if hashlib.sha256(source.read_bytes()).hexdigest() != data['source_sha256'][str(source)]:
+            if file_sha256(source) != data['source_sha256'][str(source)]:
                 raise ValueError(f'generated source hash changed: {source}')
             matched_units += 1
             matched = 0

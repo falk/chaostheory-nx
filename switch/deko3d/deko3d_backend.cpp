@@ -520,12 +520,14 @@ void AlignGlow(float* texsize, float fx, float fy, uint32_t scene_w, uint32_t sc
 struct VertexVariant {
     const DkShader* shader = nullptr;
     uint8_t unit_w = 0;
+    uint64_t vc_blocks = 0;
 };
 
 // the draw's shaders: what they are made from and their cache keys
 struct DrawShaders {
     bool prog = false, quad = false, fixed_transform = false;
     uint8_t unit_w = 0;
+    uint64_t vc_blocks = 0;
     bool gs = false;  // a quad of triangles: its stretch taken back out by quad_gs_ rather than in the pixel shader
     FixedKey fk;
     uint64_t vkey = 0, pkey = 0;
@@ -983,8 +985,8 @@ private:
     // the vertex constants and the draw constants live in one buffer each for the renderer's life; a draw pushes the
     // 16 byte registers that changed inline (pipelined: earlier draws keep the old values, after deko9's PushConstants)
     Mem vc_ubo_, dc_ubo_;
-    bool consts_valid_ = false;
-    void PushChanged(const Mem& ubo, void* shadow, const void* now, uint32_t bytes);
+    bool consts_valid_ = false, all_constants_ = false;
+    void PushRun(const Mem& ubo, void* shadow, const void* now, uint32_t off, uint32_t n);
     ShaderCache shaders_;
     Assembled asm_;
 
@@ -1109,6 +1111,7 @@ bool DekoBackend::Init(uint32_t width, uint32_t height) {
             cpu_diag_ = true, LOGI("deko3d: paired CPU service counters enabled (no sampling)");
         if (const char* e = std::getenv("CT_RT_COMPRESS"); e && *e == '0') rt_compress_ = 0;
         if (const char* e = std::getenv("CT_LIGHT_BARRIERS"); e && *e >= '0' && *e <= '3') light_barriers_ = *e - '0';
+        if (const char* e = std::getenv("CT_ALL_CONSTANTS"); e && *e == '1') all_constants_ = true;
         if (const char* e = std::getenv("CT_UNUSED_STAGES"); e && *e == '1') skip_unused_ = false;
         if (const char* e = std::getenv("CT_ALPHA_GUARD"); e && *e == '1') alpha_guard_ = true, LOGI("deko3d: alpha guard on");
         if (const char* e = std::getenv("CT_ANISO"); e && *e) aniso_ = uint32_t(std::clamp(std::atoi(e), 1, 16));
@@ -1793,12 +1796,14 @@ void DekoBackend::EnsureShaders(const State& s, const Assembled& a, DrawShaders&
     if (last_vs_.shader && last_vs_key_ == sh.vkey) {
         sh.vs = last_vs_.shader;
         sh.unit_w = last_vs_.unit_w;
+        sh.vc_blocks = last_vs_.vc_blocks;
         return;
     }
     auto vit = vshaders_.find(sh.vkey);
     if (vit != vshaders_.end()) {
         sh.vs = vit->second.shader;
         sh.unit_w = vit->second.unit_w;
+        sh.vc_blocks = vit->second.vc_blocks;
     } else {
         auto t = StatsStart();
         ShaderCache::Result r;
@@ -1822,12 +1827,15 @@ void DekoBackend::EnsureShaders(const State& s, const Assembled& a, DrawShaders&
         }
         if (pv != vpending_.end()) vpending_.erase(pv);
         sh.vs = r.shader;
-        if (sh.prog) sh.unit_w = dk::UnitTextureW(s.vs->program);
-        vshaders_[sh.vkey] = {sh.vs, sh.unit_w};
+        if (sh.prog) {
+            sh.unit_w = dk::UnitTextureW(s.vs->program);
+            sh.vc_blocks = dk::VertexConstantBlocks(s.vs->program);
+        }
+        vshaders_[sh.vkey] = {sh.vs, sh.unit_w, sh.vc_blocks};
         if (stats_) perf_.compiles++;
     }
     last_vs_key_ = sh.vkey;
-    last_vs_ = {sh.vs, sh.unit_w};
+    last_vs_ = {sh.vs, sh.unit_w, sh.vc_blocks};
 }
 
 // a base pass (depth tested and written, not EQUAL) left out while its shader compiles: its later passes (EQUAL) are
@@ -2297,8 +2305,17 @@ void DekoBackend::SetPipelineState(const State& s, const Assembled& a) {
 void DekoBackend::SetConstants(const State& s, const DrawShaders& sh, const Stage& st, uint32_t gw, uint32_t gh, bool points) {
     // the vertex constants and the draw constants go up only when they differ from the last draw's this frame
     static_assert(sizeof(last_vc_) == sizeof(s.vsc));
-    PushChanged(vc_ubo_, last_vc_.data(), s.vsc.data(), sizeof(s.vsc));
-    DrawConstants c{};
+    static_assert(sizeof(s.vsc) == 192 * 16);
+    const uint64_t blocks = all_constants_ ? dk::kAllVertexBlocks : sh.vc_blocks;
+    dk::ChangedVertexRuns(last_vc_.data(), s.vsc.data(), blocks, consts_valid_, [&](uint32_t off, uint32_t n) {
+        PushRun(vc_ubo_, last_vc_.data(), s.vsc.data(), off, n);
+    });
+    // The fixed-function transform and lighting tail is never read by
+    // programmable or pretransformed vertices. Initialize both shadows in
+    // full on the first draw so any later shader can compare against them.
+    DrawConstants c;
+    const size_t bytes = all_constants_ || sh.fixed_transform || !consts_valid_ ? sizeof(c) : offsetof(DrawConstants, wv);
+    std::memset(&c, 0, bytes);
     c.surf[0] = float(gw);
     c.surf[1] = float(gh);
     c.surf[2] = 1.0f / s.zscale;
@@ -2380,21 +2397,21 @@ void DekoBackend::SetConstants(const State& s, const DrawShaders& sh, const Stag
         for (int i = 0; i < 8; i++)
             if ((sh.fk.types >> (i * 2)) & 3) LightToView(s.lights[size_t(i)], vm, c.lt[i]);
     }
-    PushChanged(dc_ubo_, &last_dc_, &c, sizeof(c));
+    dk::ChangedConstantRuns(&last_dc_, &c, bytes, consts_valid_, [&](uint32_t off, uint32_t n) {
+        PushRun(dc_ubo_, &last_dc_, &c, off, n);
+    });
     consts_valid_ = true;
 }
 
-// the 16 byte registers of now that differ from shadow, in runs of at most 1 KiB, into ubo; shadow then holds now
-void DekoBackend::PushChanged(const Mem& ubo, void* shadow, const void* now, uint32_t bytes) {
-    auto* sh = static_cast<uint8_t*>(shadow);
-    auto* nw = static_cast<const uint8_t*>(now);
-    dk::ChangedConstantRuns(sh, nw, bytes, consts_valid_, [&](uint32_t off, uint32_t n) {
-        if (stats_) ++perf_.constant_runs;
-        if (stats_) perf_.constant_bytes += n;
-        dkCmdBufPushConstants(cmd_, ubo.gpu, ubo.size, off, n, nw + off);
-        std::memcpy(sh + off, nw + off, n);
-        if (stats_) perf_.upload += n;
-    });
+void DekoBackend::PushRun(const Mem& ubo, void* shadow, const void* now, uint32_t off, uint32_t n) {
+    const auto* src = static_cast<const uint8_t*>(now) + off;
+    if (stats_) {
+        ++perf_.constant_runs;
+        perf_.constant_bytes += n;
+    }
+    dkCmdBufPushConstants(cmd_, ubo.gpu, ubo.size, off, n, src);
+    std::memcpy(static_cast<uint8_t*>(shadow) + off, src, n);
+    if (stats_) perf_.upload += n;
 }
 
 // the viewport covers the target, the guest viewport is in the shader; the scissor clips to it

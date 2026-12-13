@@ -1,36 +1,70 @@
 #!/usr/bin/env python3
-"""prof_sym.py chaostheory.elf chaostheory.sym: the function table for the console profiler (switch/headless/ct_prof.cpp)."""
-import os, struct, subprocess, sys
+"""Build a console profiler function table from the matching ELF."""
+import argparse
+import os
+import struct
+import subprocess
+import zlib
+from pathlib import Path
 
-elf, out = sys.argv[1], sys.argv[2]
-nm = os.path.join(os.environ.get('DEVKITPRO', '/opt/devkitpro'), 'devkitA64/bin/aarch64-none-elf-nm')
-lines = subprocess.run([nm, '-n', '-C', '--defined-only', elf], capture_output=True, text=True, check=True).stdout
-syms = {}
-anchor = None
-for line in lines.splitlines():
-    parts = line.split(' ', 2)
-    if len(parts) < 3 or parts[1] not in 'TtWw':
-        continue
-    addr = int(parts[0], 16)
-    name = parts[2]
-    if name == 'ct_prof_anchor':
-        anchor = addr
-    if addr >= 1 << 32 or name.startswith('$'):
-        continue
-    # several names at one address: keep the shortest readable one (sub_X over __imp__sub_X aliases)
-    if addr not in syms or len(name) < len(syms[addr]):
-        syms[addr] = name[:120]
-if anchor is None:
-    sys.exit('no ct_prof_anchor in ' + elf)
-starts = sorted(syms)
-names = b''
-pairs = []
-for a in starts:
-    pairs.append((a, len(names)))
-    names += syms[a].encode() + b'\0'
-with open(out, 'wb') as f:
-    f.write(struct.pack('<4sII', b'BSYM', len(starts), anchor))
-    for a, o in pairs:
-        f.write(struct.pack('<II', a, o))
-    f.write(names)
-print(f'{len(starts)} functions, anchor {anchor:X}, {out}')
+
+def table(lines):
+    pairs, names = bytearray(), bytearray()
+    anchor = last = None
+    best = ''
+
+    def append():
+        pairs.extend(struct.pack('<II', last, len(names)))
+        names.extend(best.encode())
+        names.append(0)
+
+    # nm -n groups aliases. Keep only the shortest readable name per address.
+    for line in lines:
+        parts = line.rstrip('\n').split(' ', 2)
+        if len(parts) < 3 or parts[1] not in 'TtWw':
+            continue
+        addr, name = int(parts[0], 16), parts[2]
+        if name == 'ct_prof_anchor':
+            anchor = addr
+        if addr >= 1 << 32 or name.startswith('$'):
+            continue
+        if addr != last:
+            if last is not None:
+                append()
+            last, best = addr, name[:120]
+        elif len(name) < len(best):
+            best = name[:120]
+    if anchor is None:
+        raise ValueError('no ct_prof_anchor')
+    append()
+    return anchor, pairs, names
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('elf', type=Path)
+    parser.add_argument('out', type=Path)
+    parser.add_argument('--compress', action='store_true')
+    args = parser.parse_args()
+    nm = Path(os.environ.get('DEVKITPRO', '/opt/devkitpro')) / 'devkitA64/bin/aarch64-none-elf-nm'
+    with subprocess.Popen([nm, '-n', '-C', '--defined-only', args.elf], stdout=subprocess.PIPE, text=True) as proc:
+        anchor, pairs, names = table(proc.stdout)
+        if proc.wait():
+            raise SystemExit(f'nm failed for {args.elf}')
+    count = len(pairs) // 8
+    with args.out.open('wb') as f:
+        if args.compress:
+            f.write(struct.pack('<4sIII', b'ZSYM', count, anchor, len(names)))
+            for block in (pairs, names):
+                packed = zlib.compress(block, 1)
+                f.write(struct.pack('<I', len(packed)))
+                f.write(packed)
+        else:
+            f.write(struct.pack('<4sII', b'BSYM', count, anchor))
+            f.write(pairs)
+            f.write(names)
+    print(f'{count} functions, anchor {anchor:X}, {args.out}')
+
+
+if __name__ == '__main__':
+    main()
