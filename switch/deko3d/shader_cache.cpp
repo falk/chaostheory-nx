@@ -14,6 +14,7 @@
 
 #include <compiler_iface.h>
 
+#include "common/perf_stats.h"
 #include "core/log.h"
 #include "gpu/shaders.h"
 
@@ -285,7 +286,7 @@ bool ShaderCache::Load(const std::vector<uint8_t>& given, DkShader& out) {
 }
 
 const DkShader* ShaderCache::CompileHere(Stage stage, const std::string& glsl, uint64_t h) {
-    auto t = Clock::now();
+    auto t = perfstats::Enabled() ? Clock::now() : Clock::time_point{};
     auto sh = std::make_unique<DkShader>();
     std::vector<uint8_t> dksh;
     size_t heap = 0;
@@ -298,11 +299,13 @@ const DkShader* ShaderCache::CompileHere(Stage stage, const std::string& glsl, u
         std::string fail = PathOf(dir_, "fail_", h, ".glsl");
         WriteFile(fail, glsl.data(), glsl.size());
         LOGE("deko3d: shader %016llx does not compile, saved as %s", (unsigned long long)h, fail.c_str());
-        stats_.failed++;
+        if (perfstats::Enabled()) stats_.failed++;
     }
-    stats_.sync++;
-    stats_.sync_ms += MsSince(t);
-    stats_.heap_peak = std::max(stats_.heap_peak, heap);
+    if (perfstats::Enabled()) {
+        stats_.sync++;
+        stats_.sync_ms += MsSince(t);
+        stats_.heap_peak = std::max(stats_.heap_peak, heap);
+    }
     DkShader* p = ok ? sh.get() : nullptr;
     shaders_[h] = ok ? std::move(sh) : nullptr;
     return p;
@@ -384,13 +387,15 @@ ShaderCache::Result ShaderCache::Resume(uint64_t h, bool defer) {
         r.shader = CompileHere(j->stage, j->glsl, h);
         return r;
     }
-    auto t = Clock::now();
+    auto t = perfstats::Enabled() ? Clock::now() : Clock::time_point{};
     {
         std::unique_lock<std::mutex> lock(m_);
         done_cv_.wait(lock, [&] { return j->state == Job::kDone; });
     }
-    stats_.waits++;
-    stats_.wait_ms += MsSince(t);
+    if (perfstats::Enabled()) {
+        stats_.waits++;
+        stats_.wait_ms += MsSince(t);
+    }
     Poll();
     it = shaders_.find(h);
     r.shader = it != shaders_.end() ? it->second.get() : nullptr;
@@ -411,9 +416,11 @@ void ShaderCache::Poll() {
 // a compile the worker finished: its DKSH (written to the card there) into code memory, which this thread allocates
 void ShaderCache::Finish(const std::shared_ptr<Job>& j) {
     pending_.erase(j->h);
-    stats_.worker++;
-    stats_.worker_ms += j->ms;
-    stats_.heap_peak = std::max(stats_.heap_peak, j->heap);
+    if (perfstats::Enabled()) {
+        stats_.worker++;
+        stats_.worker_ms += j->ms;
+        stats_.heap_peak = std::max(stats_.heap_peak, j->heap);
+    }
     auto sh = std::make_unique<DkShader>();
     bool ok = j->ok && Load(j->dksh, *sh);
     if (j->ok && !ok) {
@@ -421,7 +428,7 @@ void ShaderCache::Finish(const std::shared_ptr<Job>& j) {
         WriteFile(fail, j->glsl.data(), j->glsl.size());
         LOGE("deko3d: shader %016llx compiled but did not load, saved as %s", (unsigned long long)j->h, fail.c_str());
     }
-    if (!ok) stats_.failed++;
+    if (!ok && perfstats::Enabled()) stats_.failed++;
     if (ok) compiled_++;
     // a shader that does not compile stays null for the run: never asked of the worker again
     shaders_[j->h] = ok ? std::move(sh) : nullptr;
@@ -441,7 +448,7 @@ void ShaderCache::Work() {
             j->state = Job::kRunning;
             busy_ = true;
         }
-        auto t = Clock::now();
+        auto t = perfstats::Enabled() ? Clock::now() : Clock::time_point{};
         bool ok = CompileDksh(j->stage, j->glsl, j->dksh, HeapWanted() ? &j->heap : nullptr);
         if (ok) {
             WriteFile(PathOf(dir_, "", j->h, ".dksh"), j->dksh.data(), j->dksh.size());
@@ -453,7 +460,7 @@ void ShaderCache::Work() {
         {
             std::lock_guard<std::mutex> lock(m_);
             j->ok = ok;
-            j->ms = MsSince(t);
+            if (perfstats::Enabled()) j->ms = MsSince(t);
             j->state = Job::kDone;
             done_.push_back(j);
             done_n_.fetch_add(1, std::memory_order_release);

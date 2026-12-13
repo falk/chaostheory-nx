@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "app/app.h"
+#include "common/perf_stats.h"
 #include "core/log.h"
 #include "d3d/gpu_frame.h"
 #include "d3d/occlusion.h"
@@ -621,6 +622,9 @@ class DekoBackend;
 DekoBackend* g_self = nullptr;
 
 class DekoBackend final : public Backend {
+    const bool stats_ = perfstats::Enabled();
+    Clock::time_point StatsStart() const { return stats_ ? Clock::now() : Clock::time_point{}; }
+
 public:
     bool Init(uint32_t width, uint32_t height) override;
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
@@ -753,7 +757,7 @@ private:
     } async_;
     const Target* base_skipped_ = nullptr;  // this frame's last base pass into this target was skipped (async)
     uint64_t base_frame_ = 0;
-    Clock::time_point async_t_ = Clock::now();
+    Clock::time_point async_t_ = StatsStart();
     void LogAsyncShaders();
     struct Stage {
         TexInfo info[4];
@@ -806,9 +810,9 @@ private:
     static constexpr bool draw_fast_ = true;
     uint64_t draw_epoch_ = 1;
     template<class T> bool Changed(dk::DrawCache<T>& cache, const T& value) {
-        perf_.state_checks++;
+        if (stats_) perf_.state_checks++;
         bool bind = cache.Update(value, draw_epoch_, draw_fast_);
-        perf_.state_emits += bind;
+        if (stats_) perf_.state_emits += bind;
         return bind;
     }
     dk::DrawCache<DkColorState> color_cache_;
@@ -865,7 +869,8 @@ private:
     const DkShader* menu_ps_ = nullptr;
     std::vector<uint8_t> menu_px_;
     double last_gpu_ms_ = 0, last_frame_ms_ = 0;
-    uint64_t draws_mark_ = 0;
+    bool menu_frame_ = false;
+    uint32_t menu_draws_ = 0;
     uint32_t draws_frame_ = 0;
     void ApplyMenu();
     bool MenuSkip(const State& s, const Stage& st) const;
@@ -1028,8 +1033,8 @@ private:
     } census_;
     void CountDraw(const State& s, const Assembled& a, const PixelKey& pk, const Stage& st);
     void LogCensus(double n);
-    Clock::time_point perf_t_ = Clock::now();
-    Clock::time_point last_present_t_ = Clock::now();
+    Clock::time_point perf_t_ = StatsStart();
+    Clock::time_point last_present_t_ = perf_t_;
     std::vector<float> intervals_;  // ms between presents since the last perf line
     // GPU timestamps of each slot's frame start and end, in reports_mem_ past the counter slots
     double gpu_ms_ = 0;
@@ -1289,9 +1294,9 @@ void DekoBackend::BeginFrame() {
     ++draw_epoch_;
     Slot& slot = Cur();
     if (slot.pending) {
-        auto t = Clock::now();
+        auto t = StatsStart();
         dkFenceWait(&slot.fence, -1);
-        perf_.wait += Ms(t);
+        if (stats_) perf_.wait += Ms(t);
         slot.pending = false;
         // GPU timer ticks (614.4 MHz) to ms
         uint64_t b = 0, busy = 0;
@@ -1304,7 +1309,10 @@ void DekoBackend::BeginFrame() {
         }
         if (busy) {
             double ms = double(busy) * 625.0 / 384.0 / 1e6;
-            gpu_ms_ += ms, gpu_frames_++;
+            if (stats_) {
+                gpu_ms_ += ms;
+                gpu_frames_++;
+            }
             last_gpu_ms_ = ms;
             DynamicResolution(ms);
         }
@@ -1377,7 +1385,7 @@ void DekoBackend::BeginFrame() {
 
 DekoBackend::Span DekoBackend::Upload(uint32_t size, uint32_t align) {
     Slot& slot = Cur();
-    perf_.upload += size;
+    if (stats_) perf_.upload += size;
     for (;;) {
         if (slot.ring_chunk < slot.ring.size()) {
             Mem& m = slot.ring[slot.ring_chunk];
@@ -1421,9 +1429,9 @@ void DekoBackend::Submit(bool wait) {
     if (wait) {
         dkQueueSignalFence(queue_, &sync_fence_, true);
         dkQueueFlush(queue_);
-        auto t = Clock::now();
+        auto t = StatsStart();
         dkFenceWait(&sync_fence_, -1);
-        perf_.wait += Ms(t);
+        if (stats_) perf_.wait += Ms(t);
     } else {
         dkQueueFlush(queue_);
     }
@@ -1436,7 +1444,7 @@ void DekoBackend::Barrier() {
     dkCmdBufBarrier(cmd_, DkBarrier_Full, DkInvalidateFlags_Image);
     clock_++;
     light_clock_++;
-    perf_.barriers++;
+    if (stats_) perf_.barriers++;
 }
 
 // the 3D engine's own writes and reads ordered: its fragments done, the texture cache dropped; L2 is shared by every
@@ -1444,7 +1452,7 @@ void DekoBackend::Barrier() {
 void DekoBackend::LightBarrier() {
     dkCmdBufBarrier(cmd_, DkBarrier_Fragments, DkInvalidateFlags_Image);
     light_clock_++;
-    perf_.light_barriers++;
+    if (stats_) perf_.light_barriers++;
 }
 
 // before an access to img: a barrier when an access of this epoch conflicts with it (deko9's HazardCheck)
@@ -1792,7 +1800,7 @@ void DekoBackend::EnsureShaders(const State& s, const Assembled& a, DrawShaders&
         sh.vs = vit->second.shader;
         sh.unit_w = vit->second.unit_w;
     } else {
-        auto t = Clock::now();
+        auto t = StatsStart();
         ShaderCache::Result r;
         auto pv = vpending_.find(sh.vkey);
         if (pv != vpending_.end()) {
@@ -1802,9 +1810,9 @@ void DekoBackend::EnsureShaders(const State& s, const Assembled& a, DrawShaders&
                                       : dk::FixedVertexGlsl(a.regs, a.pretransformed, a.decode, sh.fk, sh.quad);
             r = shaders_.Request(ShaderCache::kVertex, src, Defer(s, sh));
         }
-        perf_.compile += Ms(t);
+        if (stats_) perf_.compile += Ms(t);
         if (r.blocked && shaders_.Async()) {
-            async_.sync_ms += Ms(t);
+            if (passes_) async_.sync_ms += Ms(t);
             sh.blocked = true;
         }
         if (r.pending) {
@@ -1816,7 +1824,7 @@ void DekoBackend::EnsureShaders(const State& s, const Assembled& a, DrawShaders&
         sh.vs = r.shader;
         if (sh.prog) sh.unit_w = dk::UnitTextureW(s.vs->program);
         vshaders_[sh.vkey] = {sh.vs, sh.unit_w};
-        perf_.compiles++;
+        if (stats_) perf_.compiles++;
     }
     last_vs_key_ = sh.vkey;
     last_vs_ = {sh.vs, sh.unit_w};
@@ -1825,7 +1833,7 @@ void DekoBackend::EnsureShaders(const State& s, const Assembled& a, DrawShaders&
 // a base pass (depth tested and written, not EQUAL) left out while its shader compiles: its later passes (EQUAL) are
 // left out too (Draw)
 void DekoBackend::SkipCompiling(const State& s) {
-    async_.skipped++;
+    if (passes_) async_.skipped++;
     const bool tested = draw_ds_ && s.rs[kRsZEnable];
     if (tested && Simple(s, kMZFunc) != 0x202 && Simple(s, kMZWriteEnable)) base_skipped_ = draw_rt_, base_frame_ = frame_;
 }
@@ -1898,7 +1906,7 @@ const Img* DekoBackend::BindGuestTexture(const State& s, int i, const TextureDes
         tx.palette = pal_hash;
         uint64_t sig = MemSig(d.data, TotalSize(d)) ^ DirtyEpoch(d.data) ^ pal_hash;
         if (sig != tx.sig || !same) {
-            auto t = Clock::now();
+            auto t = StatsStart();
             tx.sig = sig;
             const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
             std::vector<uint8_t> px;
@@ -1912,7 +1920,7 @@ const Img* DekoBackend::BindGuestTexture(const State& s, int i, const TextureDes
                     uint32_t row_bytes = fi.compressed ? (lw + 3) / 4 * (fi.host == Host::BC1 ? 8 : 16)
                                                        : lw * (fi.host == Host::R16Unorm ? 2 : 4);
                     if (!pitch || px.size() < size_t(pitch) * rows * ld) {
-                        census_.decode_fail++;
+                        if (diag_) census_.decode_fail++;
                         LOG_FIRST(8, "deko3d: texture %08X format %02X %ux%u level %u not decoded", d.data, d.format, d.width, d.height, l);
                         // zeros rather than what the memory held before (the emulators give zeros, the console not)
                         if (!pitch) pitch = row_bytes;
@@ -1920,8 +1928,10 @@ const Img* DekoBackend::BindGuestTexture(const State& s, int i, const TextureDes
                     }
                     UploadPixels(tx.img, l, f, px.data(), pitch, lw, lh, ld, std::min(row_bytes, pitch), rows);
                 }
-            perf_.texup += Ms(t);
-            perf_.texups++;
+            if (stats_) {
+                perf_.texup += Ms(t);
+                perf_.texups++;
+            }
         }
     }
     if (fi.depth) st.info[i].shadow = ShadowDepthKind(d.format);
@@ -1939,12 +1949,12 @@ void DekoBackend::BindTexture(const State& s, int i, Stage& st, bool sampled) {
     TextureDesc& d = st.desc[i];
     if (!s.textures[size_t(i)]) return;
     if (!Describe(s.textures[size_t(i)], d)) {
-        census_.no_desc++;
+        if (diag_) census_.no_desc++;
         return;
     }
     st.has[i] = true;
     const FormatInfo& fi = Format(d.format);
-    if (fi.host == Host::None || !fi.bits) {
+    if (diag_ && (fi.host == Host::None || !fi.bits)) {
         census_.bad_fmt++;
         for (uint32_t& f : census_.bad_formats)
             if (!f || f == d.format + 1) {
@@ -2050,8 +2060,10 @@ void DekoBackend::BindTexture(const State& s, int i, Stage& st, bool sampled) {
                 }
             }
             if (FbDrawn() && FeedbackDraw(t)) {
-                census_.fb_copies++;
-                census_.fb_mb += AW(t) * AH(t) * 4 / 1048576.0;
+                if (diag_) {
+                    census_.fb_copies++;
+                    census_.fb_mb += AW(t) * AH(t) * 4 / 1048576.0;
+                }
                 st.img[i] = t.fb.get();
                 return;
             }
@@ -2064,8 +2076,10 @@ void DekoBackend::BindTexture(const State& s, int i, Stage& st, bool sampled) {
             // the 2D engine: dkCmdBufCopyImage goes through the copy engine, slow on block linear images (the pass
             // holding this copy and two full screen draws measured 5 ms at 720p on the OLED)
             dkCmdBufBlitImage(cmd_, &sv, &r, &dv, &r, DkBlitFlag_FilterNearest, 0);
-            census_.fb_copies++;
-            census_.fb_mb += AW(t) * AH(t) * 4 / 1048576.0;
+            if (diag_) {
+                census_.fb_copies++;
+                census_.fb_mb += AW(t) * AH(t) * 4 / 1048576.0;
+            }
             st.img[i] = t.fb.get();
             return;
         }
@@ -2168,7 +2182,7 @@ void DekoBackend::SetSamplersAndTextures(const State& s, const Assembled& a, con
         uint32_t slot;
         if (last.epoch == sampler_epoch_ && !std::memcmp(&last.value, &sm, sizeof(sm))) {
             slot = last.slot;
-            perf_.sampler_hits++;
+            if (stats_) perf_.sampler_hits++;
         } else {
             slot = SamplerSlot(sm);
             last.value = sm;
@@ -2253,7 +2267,7 @@ void DekoBackend::SetPipelineState(const State& s, const Assembled& a) {
     if (dir && bound_ds_) {
         if (bound_ds_->zdir && bound_ds_->zdir != dir) {
             dkCmdBufBarrier(cmd_, DkBarrier_None, DkInvalidateFlags_Zcull);
-            census_.zcull_flips++;
+            if (diag_) census_.zcull_flips++;
         }
         bound_ds_->zdir = dir;
     }
@@ -2375,11 +2389,11 @@ void DekoBackend::PushChanged(const Mem& ubo, void* shadow, const void* now, uin
     auto* sh = static_cast<uint8_t*>(shadow);
     auto* nw = static_cast<const uint8_t*>(now);
     dk::ChangedConstantRuns(sh, nw, bytes, consts_valid_, [&](uint32_t off, uint32_t n) {
-        ++perf_.constant_runs;
-        perf_.constant_bytes += n;
+        if (stats_) ++perf_.constant_runs;
+        if (stats_) perf_.constant_bytes += n;
         dkCmdBufPushConstants(cmd_, ubo.gpu, ubo.size, off, n, nw + off);
         std::memcpy(sh + off, nw + off, n);
-        perf_.upload += n;
+        if (stats_) perf_.upload += n;
     });
 }
 
@@ -2413,12 +2427,12 @@ constexpr uint32_t kZcMinBytes = 512;  // smaller ranges are cheaper to copy tha
 bool DekoBackend::InPlace(const VertexBuffer& b, DkGpuAddr& gpu) {
     Census& c = census_;
     if (!b.va || b.bytes < kZcMinBytes || b.src < guest_ptr_ || b.src + b.bytes > guest_ptr_ + guest_size_) {
-        c.zc_not_guest++;
+        if (diag_) c.zc_not_guest++;
         return false;
     }
     uint64_t off = uint64_t(b.src - guest_ptr_);
     if ((off & 3) || (b.stride & 3)) {
-        c.zc_misaligned++;
+        if (diag_) c.zc_misaligned++;
         return false;
     }
     // sixteen 32 byte samples of the range with the lock epoch of its buffer: a rewrite shows in either
@@ -2435,7 +2449,7 @@ bool DekoBackend::InPlace(const VertexBuffer& b, DkGpuAddr& gpu) {
         z.sig = sig, z.epoch = epoch, z.since = frame_ + 1;  // rewritten within the frame
     }
     if (frame_ + 1 - z.since < kZcStableFrames) {
-        c.zc_dynamic++;
+        if (diag_) c.zc_dynamic++;
         return false;
     }
     // every frame that draws it, the CPU's cached bytes out to memory before the GPU reads them (the title may rewrite
@@ -2444,7 +2458,7 @@ bool DekoBackend::InPlace(const VertexBuffer& b, DkGpuAddr& gpu) {
     if (z.cleaned != frame_ + 1) {
         dkMemBlockFlushCpuCache(guest_mem_, uint32_t(off), b.bytes);
         z.cleaned = frame_ + 1;
-        c.zc_cleaned += b.bytes;
+        if (diag_) c.zc_cleaned += b.bytes;
     }
     if (zc_l2_frame_ != frame_ + 1) {
         zc_l2_frame_ = frame_ + 1;
@@ -2476,7 +2490,7 @@ void DekoBackend::DrawGeometry(const Assembled& a) {
         at.offset = e.offset;
         if (!VertexFormat(e.format, at)) {
             LOG_FIRST(8, "deko3d: vertex format %u not mapped", e.format);
-            census_.drop_vfmt++;
+            if (diag_) census_.drop_vfmt++;
             return;
         }
         attribs[n++] = at;
@@ -2500,11 +2514,11 @@ void DekoBackend::DrawGeometry(const Assembled& a) {
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
         if (in_place[i]) {
-            census_.zc_bytes += b.bytes;
+            if (diag_) census_.zc_bytes += b.bytes;
             dkCmdBufBindVtxBuffer(cmd_, i, place[i], b.bytes);
             continue;
         }
-        if (guest_mem_) census_.zc_copied += b.bytes;
+        if (diag_ && guest_mem_) census_.zc_copied += b.bytes;
         Span sp = Upload(b.bytes, 16);
         if (!sp.cpu) return;
         std::memcpy(sp.cpu, b.src, b.bytes);
@@ -2714,8 +2728,9 @@ bool DekoBackend::FeedbackDraw(Target& t) {
 }
 
 void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
-    auto t0 = Clock::now();
-    perf_.draws++;
+    auto t0 = StatsStart();
+    if (menu_frame_) ++menu_draws_;
+    if (stats_) perf_.draws++;
     // diagnostics: every draw of one frame in 600 with what became of it, the passes' order on the console
     const char* fate = "drawn";
     struct Trace {
@@ -2741,9 +2756,9 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
     }
     Assembled& a = asm_;
     bool assembled = Assemble(s, prim, start, count, indices, a);
-    perf_.assemble += Ms(t0);
+    if (stats_) perf_.assemble += Ms(t0);
     if (!assembled) {
-        census_.drop_asm++;
+        if (diag_) census_.drop_asm++;
         fate = "not assembled";
         return;
     }
@@ -2752,7 +2767,7 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
         if ((a.regs >> r) & 1 && a.elements[size_t(r)].format == 87 && !((a.decode >> (r * 4)) & 15))
             a.decode |= uint64_t(dk::kDecodeBgra) << (r * 4);
     if (!BindTargets(s)) {
-        census_.drop_target++;
+        if (diag_) census_.drop_target++;
         fate = "no target";
         return;
     }
@@ -2848,11 +2863,11 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
     }
 
     Stage st;
-    auto tb = Clock::now();
+    auto tb = StatsStart();
     const uint32_t sampled = skip_unused_ ? SampledStages(s) : 0xF;
     for (int i = 0; i < 4; i++) BindTexture(s, i, st, (sampled >> i) & 1);
     if (glow_fast_ >= 2) ShareWideTaps(s, st);
-    perf_.bind += Ms(tb);
+    if (stats_) perf_.bind += Ms(tb);
     // a feedback copy, an upload or a depth conversion may have changed the binding: the same targets again (the
     // textures neither make nor free any)
     BindRenderTargets(draw_rt_, draw_ds_);
@@ -2900,11 +2915,11 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
         if (pit != pshaders_.end()) {
             sh.ps = pit->second;
         } else if (pp != ppending_.end()) {
-            auto t = Clock::now();
+            auto t = StatsStart();
             ShaderCache::Result r = shaders_.Resume(pp->second, Defer(s, sh));
-            perf_.compile += Ms(t);
+            if (stats_) perf_.compile += Ms(t);
             if (r.blocked) {
-                async_.sync_ms += Ms(t);
+                if (passes_) async_.sync_ms += Ms(t);
                 sh.blocked = true;
             }
             if (r.pending) {
@@ -2913,10 +2928,10 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
                 ppending_.erase(pp);
                 sh.ps = r.shader;
                 pshaders_[sh.pkey] = sh.ps;
-                perf_.compiles++;
+                if (stats_) perf_.compiles++;
             }
         } else {
-            auto t = Clock::now();
+            auto t = StatsStart();
             std::string glsl = dk::PixelGlsl(pk, atest);
             // diagnostics: CT_DIAG_TC_PS=<key> (hex, as the trace prints it) colours that shader's pixels by its stage 0
             // coordinates in its texture (red x, green y, wrapped), to tell collapsed coordinates from a wrong source
@@ -2930,9 +2945,9 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
                     glsl.insert(at + 15, "\no_color = vec4(fract((tc0.xy / tc0.w) / texsize[0].xy), isnan(tc0.x) ? 1.0 : 0.0, 1.0);\n");
             }
             ShaderCache::Result r = shaders_.Request(ShaderCache::kFragment, glsl, Defer(s, sh));
-            perf_.compile += Ms(t);
+            if (stats_) perf_.compile += Ms(t);
             if (r.blocked && shaders_.Async()) {
-                async_.sync_ms += Ms(t);
+                if (passes_) async_.sync_ms += Ms(t);
                 sh.blocked = true;
             }
             if (r.pending) {
@@ -2941,7 +2956,7 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
             } else {
                 sh.ps = r.shader;
                 pshaders_[sh.pkey] = sh.ps;
-                perf_.compiles++;
+                if (stats_) perf_.compiles++;
             }
         }
         if (!sh.ps_pending) {
@@ -2978,7 +2993,7 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
         fate = "skipped";
         return;
     }
-    if (sh.blocked && sh.keep) {
+    if (passes_ && sh.blocked && sh.keep) {
         async_.kept++;
         for (int i = 0; i < 6; i++)
             if (sh.keep == kKeepReasons[i]) async_.kept_by[i]++;
@@ -2997,13 +3012,13 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
         }
         if (base) base_skipped_ = nullptr;
         if (equal && base_skipped_ == draw_rt_ && base_frame_ == frame_ && !Keep(s, sh)) {
-            async_.dependent++;
+            if (passes_) async_.dependent++;
             fate = "base pass compiling";
             return;
         }
     }
     if (!sh.vs || !sh.ps) {
-        census_.drop_shader++;
+        if (diag_) census_.drop_shader++;
         fate = !sh.vs ? "no vertex shader" : "no pixel shader";
         return;
     }
@@ -3050,9 +3065,9 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
     uint32_t gw, gh;
     SurfaceSize(bound_rt_ ? s.rt : s.zs, gw, gh);
     SetPipelineState(s, a);
-    auto tc = Clock::now();
+    auto tc = StatsStart();
     SetConstants(s, sh, st, gw, gh, points);
-    perf_.consts += Ms(tc);
+    if (stats_) perf_.consts += Ms(tc);
     SetSamplersAndTextures(s, a, st);
     SetViewportScissor(s, gw);
     bool counting = s.simple[kMCountEnable >> 2] != 0;
@@ -3072,16 +3087,16 @@ void DekoBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
             if (bound_ds_) HazardsDone(bound_ds_->img, Access::Render);
         }
     }
-    auto tg = Clock::now();
+    auto tg = StatsStart();
     DrawGeometry(a);
-    perf_.geometry += Ms(tg);
+    if (stats_) perf_.geometry += Ms(tg);
     if (counting) {
         uint32_t after = report_next_++ % kReportSlots;
         dkCmdBufReportCounter(cmd_, DkCounter_SamplesPassed, reports_mem_.gpu + after * 16);
         Target* ct = bound_rt_ ? bound_rt_ : bound_ds_;
         counted_.push_back({before, after, float(AW(*ct)) * AH(*ct) / (float(ct->gw) * ct->gh)});
     }
-    perf_.draw += Ms(t0);
+    if (stats_) perf_.draw += Ms(t0);
 }
 
 // reports whose frame the GPU has finished, written as the console's GPU writes them: time, count, then 0 for done
@@ -3234,8 +3249,8 @@ void DekoBackend::Copy(const Surface& src, const Surface& dst, uint32_t count, u
 void DekoBackend::Sync(uint32_t data, uint32_t) {
     auto it = targets_.find(TargetMapKey(data, false));
     if (it == targets_.end() || !it->second.drawn || TargetStale(data)) return;
-    auto t0 = Clock::now();
-    perf_.syncs++;
+    auto t0 = StatsStart();
+    if (stats_) perf_.syncs++;
     LOG_FIRST(8, "deko3d: read back of %08X (%ux%u)", data, it->second.gw, it->second.gh);
     Target& t = it->second;
     std::vector<uint8_t> px;
@@ -3247,7 +3262,7 @@ void DekoBackend::Sync(uint32_t data, uint32_t) {
     t.read = std::move(px);
     t.drawn = false;
     t.sig = MemSig(t.data, t.bytes);
-    perf_.sync += Ms(t0);
+    if (stats_) perf_.sync += Ms(t0);
 }
 
 // A NOOVERWRITE lock: the newest copy the GPU has finished (a frame or two old) goes to guest memory and a new copy is
@@ -3320,9 +3335,9 @@ void DekoBackend::WaitFrame(uint64_t n) {
         if (present_n_[i] != n + 1) return;
         fence = present_fence_[i];
     }
-    auto t = Clock::now();
+    auto t = StatsStart();
     dkFenceWait(&fence, -1);
-    wait_ns_ += uint64_t(Ms(t) * 1e6);
+    if (stats_) wait_ns_ += uint64_t(Ms(t) * 1e6);
 }
 
 bool DekoBackend::FrameDone(uint64_t n) {
@@ -3392,7 +3407,7 @@ void DekoBackend::WriteTargetTga(Target& tg, const char* suffix) {
 }
 
 void DekoBackend::Present(const Surface& front) {
-    auto t0 = Clock::now();
+    auto t0 = StatsStart();
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
 
@@ -3527,17 +3542,26 @@ void DekoBackend::Present(const Surface& front) {
         trace_now_ = t >= trace_t_lo_ && t < trace_t_hi_;
     }
     g_presented.store(frame_, std::memory_order_relaxed);
-    auto now = Clock::now();
-    intervals_.push_back(float(std::chrono::duration<double, std::milli>(now - last_present_t_).count()));
-    last_frame_ms_ = intervals_.back();
-    draws_frame_ = uint32_t(perf_.draws - draws_mark_);
-    last_present_t_ = now;
     harness::g_frames = frame_;  // the pad script times its presses in presented frames
-    perf_.present += Ms(t0);
+    // Keep the live readout independent of periodic reports. Prime the clock
+    // when the menu opens so the first sample excludes time spent closed.
+    const bool menu_open = dbgmenu::Open();
+    if (stats_ || menu_open) {
+        auto now = Clock::now();
+        if (stats_ || menu_frame_)
+            last_frame_ms_ = std::chrono::duration<double, std::milli>(now - last_present_t_).count();
+        last_present_t_ = now;
+    }
+    menu_frame_ = menu_open;
+    draws_frame_ = menu_draws_;
+    menu_draws_ = 0;
+    if (stats_) {
+        intervals_.push_back(float(last_frame_ms_));
+        perf_.present += Ms(t0);
+        LogPerf();
+        if (shaders_.Async()) LogAsyncShaders();
+    }
     dump_now_ = false;
-    LogPerf();
-    if (shaders_.Async()) LogAsyncShaders();
-    draws_mark_ = perf_.draws;
     BeginFrame();
     ApplyMenu();
     ReleaseOldTextures();
@@ -3995,6 +4019,9 @@ void DekoBackend::LogPerf() {
     double n = double(frame_ - last_frame);
     last_frame = frame_;
     if (n <= 0) return;
+#ifdef XBE_LOG_INFO_BATCH
+    logx::InfoBatch report;
+#endif
     if (cpu_diag_ && !roi_) LogCpu();
     double title_wait = wait_ns_.exchange(0) / 1e6 / n;
     if (!roi_) {

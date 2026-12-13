@@ -47,7 +47,8 @@ You can put lines of the form `NAME=value` in `sdmc:/switch/chaostheory/env.txt`
 
 | Option | Effect |
 | --- | --- |
-| `CT_PERF_DIAG=1` | Frame time, GPU time and fps log |
+| `XBE_PERF_STATS=1` | Enable periodic frame, GPU, audio and clock reports. Off by default. |
+| `CT_PERF_DIAG=1` | Enable the same reports plus detailed draw capture statistics |
 | `CT_CPU_DIAG=1` | Opt-in game/render CPU service-counter intervals every two seconds, without sampling; invalid intervals are marked unavailable |
 | `CT_ZERO_COPY=0` | GPU reads and draws guest surfaces through copies, not in guest RAM (an A/B switch for rendering bugs) |
 | `CT_RT_COMPRESS=0` | Render targets without the GPU's framebuffer compression (an A/B switch for rendering bugs) |
@@ -104,7 +105,7 @@ switch/ryubing.sh -n 2 -t 300   # the title and menus, then the relaunch into th
 Open the Homebrew Menu, press **Y** for the netloader, then:
 
 ```sh
-$DEVKITPRO/tools/bin/nxlink -a <switch-ip> -s out/switch-deko/chaostheory.nro CT_PERF_DIAG=1
+$DEVKITPRO/tools/bin/nxlink -a <switch-ip> -s out/switch-deko/chaostheory.nro XBE_PERF_STATS=1
 ```
 
 The game files still need to be on the SD card. `-s` prints the game's log in your terminal.

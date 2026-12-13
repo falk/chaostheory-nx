@@ -6,7 +6,7 @@
 // kFrames from the mixer, folds the 5.1 mix to stereo as the XAudio2 output does (L = FL + C at CT_CENTRE_DB + 0.707 BL, R likewise,
 // no sub; mono: the average of the two), clips and converts it, and queues it. kQueued buffers stay queued, about
 // 30 ms ahead. Paused (focus lost), the voice pauses and the mixer is not run.
-// Every 10 s the log has the mixer's time per buffer and the underruns (the queue found empty).
+// With stats enabled, every 10 s the log has the mixer's time per buffer and the underruns (the queue found empty).
 #include <switch.h>
 
 #include <string>
@@ -25,6 +25,7 @@ std::string VoiceCensus();  // src/sound/mixer.cpp
 #include <vector>
 
 #include "audio/output.h"
+#include "common/perf_stats.h"
 #include "core/log.h"
 
 namespace audio {
@@ -60,6 +61,7 @@ const AudioRendererConfig kConfig = {
 };
 
 struct Output {
+    const bool stats = perfstats::Enabled();
     AudioDriver drv{};
     AudioDriverWaveBuf bufs[kBuffers]{};
     int16_t* pcm = nullptr;  // kBuffers * kFrames stereo frames, in the mempool
@@ -90,13 +92,15 @@ void Fold(const float* in, int16_t* out, uint32_t frames, bool mono) {
 
 void Fill(Output& o, int i) {
     int16_t* pcm = o.pcm + size_t(i) * kFrames * 2;
-    const uint64_t t0 = armGetSystemTick();
+    const uint64_t t0 = o.stats ? armGetSystemTick() : 0;
     o.render(o.mix.data(), kFrames);
     Fold(o.mix.data(), pcm, kFrames, g_mode == kOutputMono);
-    const uint64_t spent = armGetSystemTick() - t0;
-    o.render_ticks += spent;
-    o.render_max = std::max(o.render_max, spent);
-    o.rendered++;
+    if (o.stats) {
+        const uint64_t spent = armGetSystemTick() - t0;
+        o.render_ticks += spent;
+        o.render_max = std::max(o.render_max, spent);
+        o.rendered++;
+    }
     armDCacheFlush(pcm, kFrames * 2 * sizeof(int16_t));
     AudioDriverWaveBuf& b = o.bufs[i];
     b.data_pcm16 = pcm;
@@ -140,8 +144,10 @@ void Run(void* arg) {
                 if (b.state == AudioDriverWaveBufState_Queued || b.state == AudioDriverWaveBufState_Playing ||
                     b.state == AudioDriverWaveBufState_Waiting)
                     queued++;
-            o.queued_min = std::min<uint64_t>(o.queued_min, uint64_t(queued));
-            if (queued == 0) o.underruns++;
+            if (o.stats) {
+                o.queued_min = std::min<uint64_t>(o.queued_min, uint64_t(queued));
+                if (queued == 0) o.underruns++;
+            }
             // the buffers in ring order from the one after the newest queued
             for (int n = 0; n < kBuffers && queued < kQueued; n++) {
                 static int next = 0;
@@ -154,7 +160,7 @@ void Run(void* arg) {
             audrvUpdate(&o.drv);
             if (!audrvVoiceIsPlaying(&o.drv, 0)) audrvVoiceStart(&o.drv, 0);
         }
-        Report(o);
+        if (o.stats) Report(o);
     }
 }
 

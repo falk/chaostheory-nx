@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "core/diag.h"
+#include "common/perf_stats.h"
 #include "core/log.h"
 #include "d3d/const_dirty.h"
 #include "d3d/gpu_frame.h"
@@ -285,7 +286,7 @@ bool SamePiece(const uint8_t* a, const uint8_t* b) {
 }
 #endif
 
-// capture timing on every draw: the counter register on the Switch (steady_clock goes through clock_gettime there)
+// opt-in capture timing on every draw: the counter register on the Switch (steady_clock goes through clock_gettime there)
 #ifdef __SWITCH__
 uint64_t Tick() { return armGetSystemTick(); }
 uint64_t Ns(uint64_t t) { return armTicksToNs(armGetSystemTick() - t); }
@@ -373,6 +374,8 @@ class Threaded;
 Threaded* g_threaded = nullptr;  // the one backend, for ParkRenderThread
 
 class Threaded final : public Backend {
+    const bool stats_ = perfstats::Enabled();
+
 public:
     explicit Threaded(std::unique_ptr<Backend> inner) : inner_(std::move(inner)), ranges_(StateRanges()), fixed_(FixedRanges()) {
         ring_ = mem::AllocSystem(kHeaderRing, 64);
@@ -421,19 +424,21 @@ public:
     bool Init(uint32_t width, uint32_t height) override { return inner_->Init(width, height); }
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
-        uint64_t t = Tick();
+        uint64_t t = stats_ ? Tick() : 0;
         // the headers SendState looks up are the resources the draw reads: their use is set on the same lookup
         const bool fused = !old_capture_ && ring_;
         use_headers_ = fused;
         DrawRecord draw;
         SendState(s, true, raw_ ? &draw : nullptr);
         use_headers_ = false;
-        state_ns_ += Ns(t);
-        draws_++;
+        if (stats_) {
+            state_ns_ += Ns(t);
+            draws_++;
+        }
         uint32_t offset = UINT32_MAX;  // Put returns a four-byte aligned offset, including zero
         if (indices) {
             offset = Put(indices, size_t(count) * 2);
-            index_bytes_ += size_t(count) * 2;
+            if (stats_) index_bytes_ += size_t(count) * 2;
         }
         if (raw_) {
             draw.prim = prim;
@@ -468,14 +473,16 @@ public:
         }
         Written(s.rt);
         if (cur_->cmds.size() + cur_->folded >= kBatchCommands) Submit();
-        uint64_t ns = Ns(t);
-        capture_ns_ += ns;
-        draw_ns_ += ns;
+        if (stats_) {
+            uint64_t ns = Ns(t);
+            capture_ns_ += ns;
+            draw_ns_ += ns;
+        }
     }
 
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                uint32_t stencil) override {
-        uint64_t t = Tick();
+        uint64_t t = stats_ ? Tick() : 0;
         SendState(s);
         Cmd c{Op::Clear};
         c.a = count;
@@ -491,13 +498,13 @@ public:
         Use(s.rt.header);
         Use(s.zs.header);
         if (flags & kClearTarget) Written(s.rt);
-        capture_ns_ += Ns(t);
+        if (stats_) capture_ns_ += Ns(t);
     }
 
     // rects and points are taken now; the copy itself, CPU or GPU, runs in order like the console's
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects,
               uint32_t dst_points) override {
-        uint64_t t = Tick();
+        uint64_t t = stats_ ? Tick() : 0;
         Cmd c{Op::Copy};
         c.a = count;
         c.b = count && src_rects ? Scratch(kernel::HostPtr(src_rects), count * 16) : 0;
@@ -510,11 +517,11 @@ public:
         Use(src.header);
         Use(dst.header);
         Written(dst);
-        capture_ns_ += Ns(t);
+        if (stats_) capture_ns_ += Ns(t);
     }
 
     void Present(const Surface& front) override {
-        uint64_t t = Tick();
+        uint64_t t = stats_ ? Tick() : 0;
         Cmd c{Op::Present};
         c.s1 = front;
         c.s1.header = Header(front.header);
@@ -547,8 +554,10 @@ public:
                  (unsigned long long)resource_mismatches_);
         uint64_t id = Submit();
         // the frame's capture time goes out once, not as an atomic add per draw
-        g_perf_capture_ns.fetch_add(capture_ns_ + Ns(t), std::memory_order_relaxed);
-        capture_ns_ = 0;
+        if (stats_) {
+            g_perf_capture_ns.fetch_add(capture_ns_ + Ns(t), std::memory_order_relaxed);
+            capture_ns_ = 0;
+        }
         // the title records one frame while the one before it draws
         Wait(last_present_, WaitFor::Frame, nullptr);
         last_present_ = id;
@@ -683,7 +692,7 @@ private:
         // only surfaces the GPU wrote since the last read-back hold anything newer than guest memory
         last_written_ = ~0u;
         if (!written_.erase(data)) return;
-        (late ? g_perf_sync_late : g_perf_sync_block)++;
+        if (stats_) (late ? g_perf_sync_late : g_perf_sync_block)++;
         if (diag::Perf() && logged_.insert(uint64_t(data) << 1 | (late ? 1 : 0)).second) {
             const char* why = late ? "a NOOVERWRITE lock without a finished copy" : "a lock / BlockOnResource";
             LOGI("render thread: read-back of %08X for %s", data, why);
@@ -718,7 +727,7 @@ private:
         } else {
             std::memcpy(now, kernel::HostPtr(header), kHeaderBytes);
         }
-        header_lookups_++;
+        if (stats_) header_lookups_++;
         const uint64_t copies = header_copies_, pos = ring_pos_;
         uint32_t at;
         if (!old_capture_) {
@@ -729,7 +738,7 @@ private:
             }
             if (!(c.made && SameHeader(c.bytes, now) && ring_pos_ - c.made < kHeaderRing / 2)) {
                 c.at = Scratch(now, kHeaderBytes);
-                header_copies_++;
+                if (stats_ || verify_) header_copies_++;
                 c.made = ring_pos_;
                 std::memcpy(c.bytes, now, kHeaderBytes);
             }
@@ -748,7 +757,7 @@ private:
         r = {header, &c};
         if (c.made && SameHeader(c.bytes, now) && ring_pos_ - c.made < kHeaderRing / 2) return c.at;
         c.at = Scratch(now, kHeaderBytes);
-        header_copies_++;
+        if (stats_ || verify_) header_copies_++;
         c.made = ring_pos_;
         std::memcpy(c.bytes, now, kHeaderBytes);
         return c.at;
@@ -870,7 +879,7 @@ private:
             for (; m; m &= m - 1) {
                 size_t piece = (w * 64 + size_t(__builtin_ctzll(m))) * kStatePiece;
                 size_t a = std::max(r.off, piece), n = std::min(end, piece + kStatePiece) - a;
-                compared_ += n;
+                if (stats_) compared_ += n;
                 if (n == kPiece ? !SamePiece(sent + a, now + a) : !Same(sent + a, now + a, n))
                     StoreDelta(sent + a, now + a, n);
             }
@@ -915,7 +924,7 @@ private:
             if (!bits) continue;
             if (raw) {
                 uint64_t full = bits & p.full[w];
-                compared_ += kStatePiece * __builtin_popcountll(full);
+                if (stats_) compared_ += kStatePiece * __builtin_popcountll(full);
                 EmitFull(now, w * 64 * kStatePiece, full);
                 bits &= ~full;
             }
@@ -923,7 +932,7 @@ private:
                 const Piece& q = p.piece[w * 64 + size_t(__builtin_ctzll(m))];
                 for (uint32_t k = 0; k < q.n; k++) {
                     size_t a = q.off[k], n = q.len[k];
-                    compared_ += n;
+                    if (stats_) compared_ += n;
                     if (raw) Emit(now, a, n);
                     else if (n == kPiece ? !SamePiece(sent + a, now + a) : !Same(sent + a, now + a, n))
                         StoreDelta(sent + a, now + a, n);
@@ -981,7 +990,8 @@ private:
             SendConstants(now, ranges_[const_range_]);
 #ifdef __SWITCH__
             cur_->bytes.AppendRecords(kRawCapacity, [&](uint8_t*& dst) {
-                compared_ += RawPieces(dst, now, marked, std::make_index_sequence<std::size(kRawRanges)>{});
+                const auto bytes = RawPieces(dst, now, marked, std::make_index_sequence<std::size(kRawRanges)>{});
+                if (stats_) compared_ += bytes;
             });
 #else
             SendPieces<true>(now, marked, state_pieces_);
@@ -1001,7 +1011,7 @@ private:
             SendShaders(s, c);
             c.data = uint32_t(first);
             c.size = uint32_t(cur_->bytes.size() - first);
-            state_bytes_ += c.size;
+            if (stats_) state_bytes_ += c.size;
             if (draw) {
                 draw->data = c.data;
                 draw->size = c.size;
@@ -1058,7 +1068,7 @@ private:
         if (cur_->bytes.size() == first && c.vs < 0 && c.ps < 0) return;
         c.data = uint32_t(first);
         c.size = uint32_t(cur_->bytes.size() - first);
-        state_bytes_ += c.size;
+        if (stats_) state_bytes_ += c.size;
         cur_->cmds.push_back(c);
     }
 
@@ -1099,7 +1109,7 @@ private:
         constexpr uint32_t bindingBytes = offsetof(State, index_buffer) - bindings;
         constexpr uint32_t targetBytes = 2 * sizeof(Surface);
         uint32_t n = uint32_t(__builtin_popcount(mask));
-        header_lookups_ += n;
+        if (stats_) header_lookups_ += n;
         uint8_t* to = cur_->bytes.Grow(28 + bindingBytes + targetBytes + n * kSlotBytes);
         const uint32_t first[] = {bindings, bindingBytes}, second[] = {targets, targetBytes};
         std::memcpy(to, first, 8);
@@ -1122,7 +1132,7 @@ private:
         uint32_t mask = 0;
         for (size_t i = 0; i < kSlots; i++) mask |= uint32_t(keys[i] != 0) << i;
         uint32_t n = uint32_t(__builtin_popcount(mask));
-        header_lookups_ += n;
+        if (stats_) header_lookups_ += n;
         uint8_t* to = cur_->bytes.Grow(12 + n * kSlotBytes);
 #endif
         uint32_t head[3] = {kHeaders, 4 + n * kSlotBytes, mask};
@@ -1274,12 +1284,12 @@ private:
                 free_.pop_back();
             }
         }
-        submits_++;
-        captured_ += bytes;
+        if (stats_) submits_++;
+        if (stats_) captured_ += bytes;
         // a render thread still busy takes the batch without the wake-up call
         if (wake) {
             cv_.notify_one();
-            wakes_++;
+            if (stats_) wakes_++;
         }
         if (old_capture_) {
             cur_ = NewBatch();
@@ -1293,11 +1303,12 @@ private:
     void Wait(uint64_t id, WaitFor kind, const char* why) {
         if (!id || done_.load() >= id) return;
         if (id >= cur_->id) id = Submit();
-        uint64_t t = Tick();
+        uint64_t t = stats_ ? Tick() : 0;
         {
             std::unique_lock lock(m_);
             done_cv_.wait(lock, [&] { return done_.load() >= id; });
         }
+        if (!stats_) return;
         uint64_t ns = Ns(t);
         g_perf_wait_ns += ns;
         g_perf_wait_kind_ns[size_t(kind)] += ns;
@@ -1479,7 +1490,7 @@ private:
             c.at = RingCopy(render_ring_, render_ring_pos_, now, kHeaderBytes);
             c.made = render_ring_pos_;
             std::memcpy(c.bytes, now, kHeaderBytes);
-            render_copies_.store(render_copies_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            if (stats_) render_copies_.store(render_copies_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         }
         if (verify_) CheckHeader(render_check_headers_, header, now, c.at, made, pos, render_ring_pos_);
         return c.at;
