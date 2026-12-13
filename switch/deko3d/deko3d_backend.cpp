@@ -630,7 +630,7 @@ public:
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                uint32_t stencil) override;
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override;
-    void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points) override;
+    void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points, float, float) override;
     void Present(const Surface& front) override;
     void Sync(uint32_t data, uint32_t size) override;
     void SyncLate(uint32_t data) override;
@@ -3190,7 +3190,7 @@ void DekoBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, ui
     list_work_ = true;
 }
 
-void DekoBackend::Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points) {
+void DekoBackend::Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points, float, float) {
     Target* src_t = FindTarget(src, false);
     if (diag_ && Traced())
         LOGI("deko3d: trace copy %08X -> %08X, %u rects, source %s", mem::VirtualFromPhysical(src.data),

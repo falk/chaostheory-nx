@@ -2,14 +2,15 @@
 # build.sh: one image's NRO, the game drawn with deko3d (switch/deko3d), the Switch build to play
 #   -i image: sc3 (sc3.xbe -> chaostheory.nro, the default: the game is single player only) or game (default.xbe ->
 #      default.nro, the boot logos and versus, not part of it); generated/<image>
-#   -s SDK folder (default sdk, then ../XboxXBE-Recomp)   -g generated code (default generated/<image>)   -o out folder (default out/switch-deko)
+#   -s SDK folder (default pinned fork)   -g generated code (default generated/<image>)   -o out folder (default out/switch-deko)
 #   PROF=0: without the console profiler (in by default, idle unless CT_PROF=1 is passed)
 #   RENDER_THREAD=1: the renderer on a thread of its own (src/d3d/render_thread.cpp), else on the title's D3D thread
 # Generated code with clang, host code with devkitA64's GCC, linked by devkitA64 with libnx, deko3d and UAM
 # (build-uam.sh first).
 set -e
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-SDK=$REPO/sdk; [ -d "$SDK" ] || SDK=$REPO/../XboxXBE-Recomp; OUT=$REPO/out/switch-deko; IMAGE=sc3; GEN=
+SDK=""
+OUT=$REPO/out/switch-deko; IMAGE=sc3; GEN=
 while getopts i:s:g:o: opt; do
     case $opt in i) IMAGE=$OPTARG ;; s) SDK=$OPTARG ;; g) GEN=$OPTARG ;; o) OUT=$OPTARG ;; *) sed -n 2,7p "$0"; exit 2 ;; esac
 done
@@ -17,9 +18,20 @@ GEN=${GEN:-$REPO/generated/$IMAGE}
 # the NRO is named as app::kGame.images names the image's executable (src/common/game_info.cpp)
 NAME=$([ "$IMAGE" = sc3 ] && echo chaostheory || echo default)
 [ -f "$GEN/x86_func_mapping.cpp" ] || { echo "no generated code in $GEN: run switch/recomp.sh"; exit 1; }
+# The SC3 section hook is linked even when capture is disabled at runtime.
+# Reject stale call summaries here, before the SDK startup check on console.
+if [ "$IMAGE" = sc3 ] && [ "${RENDER_THREAD:-1}" = 1 ] &&
+   grep -Eq '\{[[:space:]]*sub_0027363C[[:space:]]*,[[:space:]]*__imp__sub_0027363C[[:space:]]*,' "$GEN/x86_func_mapping.cpp"; then
+    echo "stale call summary for sub_0027363C in $GEN. Regenerate SC3 with native_sources covering src/game/hot_section.cpp (switch/recomp.sh)." >&2
+    exit 1
+fi
 : "${DEVKITPRO:?devkitPro is needed}"
 UAM=${UAM:-$REPO/out/switch-deko/uam}
 [ -f "$UAM/libuam.a" ] || { echo "no $UAM/libuam.a: run switch/build-uam.sh"; exit 1; }
+if [ -z "$SDK" ]; then
+    SDK=$(cat "$REPO/out/switch/tools/translated-sdk-dir" 2>/dev/null) || SDK=
+    [ -f "$SDK/runtime/cpu/x86_ops.h" ] || { echo "Run switch/recomp.sh first or pass -s SDK" >&2; exit 1; }
+fi
 SDK=$(realpath "$SDK"); GEN=$(realpath "$GEN"); mkdir -p "$OUT/gen"; OUT=$(realpath "$OUT")
 A64=$DEVKITPRO/devkitA64; NX=$DEVKITPRO/libnx; H=$SDK/harness; RT=$SDK/runtime; SW=$REPO/switch/headless; DK=$REPO/switch/deko3d
 GCCVER=$("$A64/bin/aarch64-none-elf-gcc" -dumpversion)
@@ -63,7 +75,7 @@ ls "$GEN"/x86_recomp.*.cpp "$GEN"/x86_func_mapping.cpp | xargs -P "$JOBS" -I{} s
 # host code: the headless build's sources with this renderer for the null one
 # sc3.xbe's Bink library is replaced whole (src/game/bink.cpp), the SDK's adjustments to it left out
 NOBINK=$([ "$IMAGE" = sc3 ] && echo '|/xdk/bink.cpp')
-SRC="$(ls "$RT"/*/*.cpp | grep -Ev "/runtime/app/|/core/input.cpp|/gpu/(d3d12|render_thread).cpp|/audio/xaudio2.cpp|/xdk/(d3d8|dsound).cpp$NOBINK")
+SRC="$(ls "$RT"/*/*.cpp | grep -Ev "/runtime/app/|/core/input.cpp|/gpu/(backend_common|d3d11|d3d12|render_thread|spirv|texturedumper|vulkan|vulkan_api).cpp|/audio/xaudio2.cpp|/xdk/(d3d8|dsound).cpp$NOBINK")
      $RT/app/game_files.cpp
      $(ls "$REPO"/src/*/*.cpp | grep -Ev '/src/(audio/xaudio2|d3d/d3d12|common/(monitor|cursor|mouse_keyboard|gyro|focus_pause|menu|game_files)).cpp' |
        { [ "$RTHREAD" = 1 ] && cat || grep -v /src/d3d/render_thread.cpp; })
