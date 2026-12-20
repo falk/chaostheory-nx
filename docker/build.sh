@@ -2,7 +2,7 @@
 # docker/build.sh: chaostheory.nro (sc3.xbe, single player) built in Docker, so only Docker is needed on this machine. Needs your own game's
 # default.xbe and sc3.xbe in assets/ (USA). The image (chaostheory-nx-builder) is made on first use and again
 # when the pinned SDK commit changes; the recompiled code and objects stay in generated/ and out/ for the next build.
-#   PROF=0, RENDER_THREAD=0, JOBS and EXTRA_CXXFLAGS are passed on to switch/build.sh
+#   DEBUG, PROFILE, PROF, RENDER_THREAD=0, JOBS and EXTRA_CXXFLAGS are passed on to switch/build.sh
 set -e
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 for xbe in default.xbe sc3.xbe; do
@@ -13,7 +13,7 @@ SDK_REV=$(sed -n 's/.*GIT_TAG \([a-f0-9]\{40\}\)).*/\1/p' "$REPO/switch/tools/re
 IMAGE=chaostheory-nx-builder:${SDK_REV:0:12}
 docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build -t "$IMAGE" --build-arg SDK_REV="$SDK_REV" -f "$REPO/docker/Dockerfile" "$REPO"
 docker run --rm -u "$(id -u):$(id -g)" -v "$REPO:/work" \
-    -e SDK_REV="$SDK_REV" -e PROF -e RENDER_THREAD -e JOBS -e EXTRA_CXXFLAGS "$IMAGE" bash -c '
+    -e SDK_REV="$SDK_REV" -e DEBUG -e PROFILE -e PROF -e RENDER_THREAD -e JOBS -e EXTRA_CXXFLAGS "$IMAGE" bash -c '
     set -e
     # the recompiler config, written once from default.xbe (switch/symbols.sh); hand edits to it are kept
     [ -f config/game.toml ] || switch/symbols.sh -s /opt/xbe-sdk

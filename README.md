@@ -97,6 +97,11 @@ docker/build.sh                                   # -> out/switch-deko/chaostheo
 
 On the first run this writes `config/game.toml` and `config/sc3.toml` (`switch/symbols.sh`), recompiles both images into `generated/` and builds `chaostheory.nro` from `sc3.xbe`. `PROF=0 docker/build.sh` leaves the profiler out; `EXTRA_CXXFLAGS` is passed on too.
 
+Default builds leave SD logging off, even when the sampler is available.
+Use `DEBUG=1 docker/build.sh` or `PROFILE=1 docker/build.sh` to log automatically.
+An explicit `PROF=1` also enables logging. The same flags work with `switch/build.sh`.
+At launch, `XBE_SD_LOG=1` saves a log under `logs/` and `XBE_SD_LOG=0` disables SD logging.
+
 ### Run under Ryubing
 
 `switch/ryubing.sh` copies `chaostheory.nro` into the emulator's SD card (`~/.config/Ryujinx/sdcard/switch/chaostheory/`, the disc's files in `game/` there) and runs them through kisak-switch-v2's `run-ryubing-until.sh` (Xvfb, NVIDIA Vulkan, the shared emulator lock). Ryujinx has no loader to chain to, so when the game relaunches (each mission start) the script starts the NRO again; it reads `hdd/launch.bin` as on the console. `pad-<n>.txt` in that folder becomes `pad.txt` for launch n, and screenshots (`shots` holding N: every N frames) go to `out/ryubing/shots-<n>/`.
