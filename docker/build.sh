@@ -13,7 +13,7 @@ SDK_REV=$(sed -n 's/.*GIT_TAG \([a-f0-9]\{40\}\)).*/\1/p' "$REPO/switch/tools/re
 IMAGE=chaostheory-nx-builder:${SDK_REV:0:12}
 docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build -t "$IMAGE" --build-arg SDK_REV="$SDK_REV" -f "$REPO/docker/Dockerfile" "$REPO"
 docker run --rm -u "$(id -u):$(id -g)" -v "$REPO:/work" \
-    -e SDK_REV="$SDK_REV" -e DEBUG -e PROFILE -e PROF -e RENDER_THREAD -e JOBS -e EXTRA_CXXFLAGS "$IMAGE" bash -c '
+    -e CT_HOT -e MESH_CULL -e SDK_REV="$SDK_REV" -e DEBUG -e PROFILE -e PROF -e RENDER_THREAD -e JOBS -e EXTRA_CXXFLAGS "$IMAGE" bash -c '
     set -e
     # the recompiler config, written once from default.xbe (switch/symbols.sh); hand edits to it are kept
     [ -f config/game.toml ] && [ -f config/sc3.toml ] || switch/symbols.sh -s /opt/xbe-sdk
@@ -27,8 +27,7 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$REPO:/work" \
         if [ ! -f $m ] || [ assets/$xbe -nt $m ] || [ config/$name.toml -nt $m ]; then stale=1; fi
         # A new native override changes which guest calls can be summarized.
         if [ "$name" = sc3 ]; then
-            python3 /opt/xbe-sdk/tools/recomp/switch_config.py "config/$name.toml" out/sc3-check.toml \
-                --native src --native switch/headless --native switch/deko3d --rep-inline --opt-in-leaves
+            python3 -B switch/tools/sc3_config.py /opt/xbe-sdk out/sc3-check.toml
             cmp -s out/sc3-check.toml out/sc3-switch.toml || stale=1
         fi
     done

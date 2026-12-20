@@ -23,8 +23,7 @@ for name in game sc3; do
     [ -f "config/$name.toml" ] || continue
     cfg="config/$name.toml"
     if [ "$name" = sc3 ]; then
-        python3 "$SDK/tools/recomp/switch_config.py" "$cfg" out/sc3-switch.toml \
-            --native src --native switch/headless --native switch/deko3d --rep-inline --opt-in-leaves
+        python3 -B switch/tools/sc3_config.py "$SDK" out/sc3-switch.toml
         cfg=out/sc3-switch.toml
     fi
     "$T/xbe_recomp" "$cfg" --xdk "$SDK/xdk"

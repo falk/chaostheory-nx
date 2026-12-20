@@ -3,6 +3,8 @@
 #   -i image: sc3 (sc3.xbe -> chaostheory.nro, the default: the game is single player only) or game (default.xbe ->
 #      default.nro, the boot logos and versus, not part of it); generated/<image>
 #   -s SDK folder (default pinned fork)   -g generated code (default generated/<image>)   -o out folder (default out/switch-deko)
+#   CT_HOT=0: disable the SC3 hot call pass (also pass to switch/recomp.sh to reset layout)
+#   MESH_CULL=1: experimental static mesh culling for the profiled primary pass
 #   PROF=0: without the console profiler (in by default, idle unless CT_PROF=1 is passed)
 #   RENDER_THREAD=1: the renderer on a thread of its own (src/d3d/render_thread.cpp), else on the title's D3D thread
 # Generated code with clang, host code with devkitA64's GCC, linked by devkitA64 with libnx, deko3d and UAM
@@ -96,10 +98,64 @@ for f in $SRC; do
 done
 for j in "${compile_jobs[@]}"; do wait "$j" || exit 1; done
 
-"$A64/bin/aarch64-none-elf-g++" -specs="$NX/switch.specs" -g -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE \
-    -Wl,--gc-sections -Wl,--wrap=__cxa_throw -Wl,--wrap=threadCreate -Wl,--wrap=threadClose -Wl,--wrap=dkMemBlockCreate -Wl,--wrap=_ZN6kernel8RelaunchEPKc -Wl,--wrap=_ZN6kernel8ShutdownEi -Wl,-Map,"$OUT/$NAME.map" "${objs[@]}" "$GENOBJ"/*.o "$UAM/libuam.a" \
+# Only link partitions still present after regeneration, even when changing
+# the hot list without changing any header.
+generated=()
+for f in "$GEN"/x86_func_mapping.cpp "$GEN"/x86_recomp.*.cpp; do
+    name=${f##*/}
+    generated+=("$GENOBJ/${name%.cpp}.o")
+done
+link_image() {
+    "$A64/bin/aarch64-none-elf-g++" -specs="$NX/switch.specs" -g -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE \
+    -Wl,--gc-sections -Wl,--wrap=__cxa_throw -Wl,--wrap=threadCreate -Wl,--wrap=threadClose -Wl,--wrap=dkMemBlockCreate -Wl,--wrap=_ZN6kernel8RelaunchEPKc -Wl,--wrap=_ZN6kernel8ShutdownEi -Wl,-Map,"$OUT/$NAME.map" "${objs[@]}" "${generated[@]}" "$UAM/libuam.a" \
     -L"$DEVKITPRO/portlibs/switch/lib" -lavcodec -lswresample -lavutil -ldav1d -lz \
-    -L"$NX/lib" -ldeko3d -lnx -o "$OUT/$NAME.elf"
+    -L"$NX/lib" -ldeko3d -lnx -o "$1"
+}
+
+hot_calls=0
+if [[ $IMAGE == sc3 && ${CT_HOT:-1} == 1 && -f "$GEN/x86_recomp.hot.0.cpp" ]]; then
+    # Guarded direct calls bypass the SDK wrappers used to count and audit indirect calls.
+    if [[ $COMMON == *-DXBE_CHECK_GUEST_ABI* || $COMMON == *-DX86_ICALL_STATS* ]]; then
+        echo "Dispatch instrumentation enabled, keeping original calls"
+    else
+        hot_calls=$(python3 -B "$REPO/switch/tools/sc3_config.py" --matches "$GEN" "$REPO/config/sc3-indirect.json")
+        if [ "$hot_calls" = 0 ]; then echo "Custom translation, keeping original calls"; fi
+    fi
+fi
+if [[ ${MESH_CULL:-0} == 1 && $hot_calls == 0 ]]; then
+    echo "MESH_CULL requires the standard SC3 hot call pass without dispatch instrumentation." >&2
+    exit 1
+fi
+if [ "$hot_calls" = 1 ]; then
+    # Resolve native overrides with the actual host objects and flags first.
+    # Only replace hot objects, retaining the original link order and cache.
+    ESPDIR=$OUT/esp-$gen_key
+    mkdir -p "$ESPDIR"
+    link_image "$ESPDIR/baseline.elf"
+    esp_tool=(python3 "$REPO/switch/tools/pass_esp.py" "$GEN" "$ESPDIR" --nm "$A64/bin/aarch64-none-elf-nm")
+    if [ "${MESH_CULL:-0}" = 1 ]; then esp_tool+=(--mesh-cull); fi
+    esp_tool+=(--inline-leaves --indirect-profile "$REPO/config/sc3-indirect.json")
+    "${esp_tool[@]}" "$ESPDIR/baseline.elf"
+    hot=()
+    for i in "${!generated[@]}"; do
+        name=${generated[i]##*/}
+        case "$name" in
+            x86_recomp.hot.*.o)
+                [ -f "$GEN/${name%.o}.cpp" ] || { echo "stale hot object $name" >&2; exit 1; }
+                hot+=("$ESPDIR/${name%.o}.cpp")
+                generated[i]=$ESPDIR/$name ;;
+        esac
+    done
+    printf '%s\0' "${hot[@]}" | xargs -0 -P "$JOBS" -n1 sh -ec '
+        o=${1%.cpp}.o
+        [ "$o" -nt "$1" ] && exit 0
+        $CLANG -I"$RT" -I"$GEN" -c "$1" -o "$o.tmp"
+        mv "$o.tmp" "$o"' sh
+fi
+link_image "$OUT/$NAME.elf"
+if [ "$hot_calls" = 1 ]; then
+    "${esp_tool[@]}" --verify "$OUT/$NAME.elf"
+fi
 "$DEVKITPRO/tools/bin/nacptool" --create "Splinter Cell Chaos Theory" "chaostheory-nx" "0.1" "$OUT/$NAME.nacp" >/dev/null
 # Omit the profiler table entirely when sampling is compiled out, even
 # when the output directory contains RomFS files from a previous build.

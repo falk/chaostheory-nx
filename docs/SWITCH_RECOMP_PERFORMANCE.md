@@ -6,6 +6,9 @@ Docker builder compares the overlay on each build, including a hash of the
 native sources used to identify replacement functions. For manual builds,
 rerun `switch/recomp.sh` after changing those sources or the SDK.
 
+See [SC3 hot calls](SC3_HOT_CALLS.md) for the current default call optimizations,
+the baseline build switch and the separate mesh culling experiment.
+
 The Switch defaults enable call summaries, flag liveness and inline REP.
 New USA single-player configurations also retain proven-preserved registers
 at two measured callers. Existing configs keep their own caller lists.
@@ -13,7 +16,7 @@ To test leaf inlining, set `inline_leaf = true` under `[xbe]` in
 `config/sc3.toml` and regenerate. Set `inline_load_leaf = false` alongside
 it to restrict the experiment to returns and register or immediate moves.
 
-## Lighthouse on Switch Lite
+## Earlier SDK leaf inlining experiment on Switch Lite
 
 The same quick restart and scripted inputs ran at fixed 1280×720 on handheld
 clocks of 1020 MHz CPU, 460.8 MHz GPU and 1600 MHz memory. Each run used a
