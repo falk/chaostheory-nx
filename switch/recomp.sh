@@ -21,7 +21,13 @@ cd "$REPO"
 [ -f config/game.toml ] || { echo "no config/game.toml: run switch/symbols.sh"; exit 1; }
 for name in game sc3; do
     [ -f "config/$name.toml" ] || continue
-    "$T/xbe_recomp" "config/$name.toml" --xdk "$SDK/xdk"
+    cfg="config/$name.toml"
+    if [ "$name" = sc3 ]; then
+        python3 "$SDK/tools/recomp/switch_config.py" "$cfg" out/sc3-switch.toml \
+            --native src --native switch/headless --native switch/deko3d --rep-inline --opt-in-leaves
+        cfg=out/sc3-switch.toml
+    fi
+    "$T/xbe_recomp" "$cfg" --xdk "$SDK/xdk"
     echo "generated $REPO/generated/$name"
 done
 # Only reuse completed translations with the matching runtime and Docker revision.

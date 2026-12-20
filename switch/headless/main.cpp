@@ -3,7 +3,7 @@
 //
 // sdmc:/switch/chaostheory/chaostheory.nro, the extracted disc in sdmc:/switch/chaostheory/game.
 // Run from the homebrew menu, or with: nxlink -s chaostheory.nro [NAME=value ...]; the log streams back over nxlink when
-// nxlink started it, else it goes to svcOutputDebugString, and always to sdmc:/switch/chaostheory/logs.
+// nxlink started it, else it goes to svcOutputDebugString. Release SD logging requires XBE_SD_LOG=1.
 // Arguments of the form NAME=value are set in the environment before boot, e.g. XBE_PIN=off or XBE_PIN=split:1,0x2C
 // for the guest threads' placement (kernel/threads.cpp), CT_SKIP_FILMS=1 to end every film as it starts.
 // The game quits through its own menu; the HOME menu closes it too.
@@ -123,7 +123,12 @@ int main(int argc, char** argv) {
     std::string game = std::string(kRoot) + "/game";
     setenv("GAME_DIR", game.c_str(), 1);
 
-    logx::Init((app::ExeDir() / "logs").string(), app::kGame.log);
+    const char* sd = std::getenv("XBE_SD_LOG");
+#if defined(DEBUG) || defined(_DEBUG) || defined(XBE_PROFILE) || defined(CT_ROI_BUILD)
+    if (!sd) sd = "1";
+#endif
+    if (sd && std::strcmp(sd, "1") == 0)
+        logx::Init((app::ExeDir() / "logs").string(), app::kGame.log);
     LOGI("chaostheory: %s, log %s", game.c_str(), g_sockets ? "over nxlink" : "to the debug output");
     const bool stats = perfstats::Enabled();
     if (stats) platform::ReportClocks();
