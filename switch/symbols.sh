@@ -27,5 +27,10 @@ for pair in default.xbe:game sc3.xbe:sc3; do
     "$T/xbe_symbols" "assets/$xbe" "$SDK/xdk" --out "config/$name.toml" --name "$name" --library Game.dll
     # Switch links translated functions directly. Include native overrides in call analysis.
     sed -i 's/^library = .*/native_sources = ["src"]/' "config/$name.toml"
+    # Only these two USA single-player callers were tested with register
+    # retention. Leave other callers and existing user configs alone.
+    if [ "$name" = sc3 ]; then
+        sed -i '/^native_sources =/a call_keep_gprs = [0x00238C00, 0x0023644D]' "config/$name.toml"
+    fi
     echo "wrote config/$name.toml"
 done

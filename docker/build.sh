@@ -16,7 +16,7 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$REPO:/work" \
     -e SDK_REV="$SDK_REV" -e DEBUG -e PROFILE -e PROF -e RENDER_THREAD -e JOBS -e EXTRA_CXXFLAGS "$IMAGE" bash -c '
     set -e
     # the recompiler config, written once from default.xbe (switch/symbols.sh); hand edits to it are kept
-    [ -f config/game.toml ] || switch/symbols.sh -s /opt/xbe-sdk
+    [ -f config/game.toml ] && [ -f config/sc3.toml ] || switch/symbols.sh -s /opt/xbe-sdk
     # recompile when there is no recompiler or generated code yet, or an xbe or a config is newer than it
     stale=0
     [ "$(cat out/switch/tools/translated-sdk 2>/dev/null)" = "$SDK_REV" ] || stale=1
@@ -26,7 +26,11 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$REPO:/work" \
         [ -f config/$name.toml ] || continue
         if [ ! -f $m ] || [ assets/$xbe -nt $m ] || [ config/$name.toml -nt $m ]; then stale=1; fi
         # A new native override changes which guest calls can be summarized.
-        if [ "$name" = sc3 ] && [ src/game/hot_section.cpp -nt "$m" ]; then stale=1; fi
+        if [ "$name" = sc3 ]; then
+            python3 /opt/xbe-sdk/tools/recomp/switch_config.py "config/$name.toml" out/sc3-check.toml \
+                --native src --native switch/headless --native switch/deko3d --rep-inline --opt-in-leaves
+            cmp -s out/sc3-check.toml out/sc3-switch.toml || stale=1
+        fi
     done
     [ $stale = 0 ] || switch/recomp.sh -s /opt/xbe-sdk
     # the one NRO: chaostheory.nro, from sc3.xbe (single player)
