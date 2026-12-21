@@ -23,11 +23,16 @@ def overlay(sdk, output):
         hot = Path('config/sc3-hot.txt')
         text += f'# hot list {hashlib.sha256(hot.read_bytes()).hexdigest()}\n'
         text += 'hot_functions = "../config/sc3-hot.txt"\nicall_cache = true\n'
+        # ARM64 can use the displacement in the load/store itself. The SDK
+        # relies on the low and high 64 KiB of guest address space being unused.
+        if (xbe.get('title') == 0x55530038 and xbe.get('entry') == 0x2D0CD
+                and 'disp_fold' not in xbe):
+            text += 'disp_fold = true\n'
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(text)
 
 
-def matches(generated, profile):
+def matches(generated, profile, folded_only=False):
     # The current symbol generator includes five more unresolved stubs than
     # older configs. Both maps have exactly the same translated hot bodies.
     mapping = hashlib.sha256((generated / 'x86_func_mapping.cpp').read_bytes()).hexdigest()
@@ -36,12 +41,14 @@ def matches(generated, profile):
     digest = hashlib.sha256()
     for path in sorted(generated.glob('x86_recomp.hot.*.cpp')):
         digest.update(hashlib.sha256(path.read_bytes()).digest())
-    return digest.hexdigest() == profile['hot_sha256']
+    if folded_only:
+        return digest.hexdigest() == profile.get('folded_hot_sha256')
+    return digest.hexdigest() in (profile['hot_sha256'], profile.get('folded_hot_sha256'))
 
 
 if __name__ == '__main__':
-    if sys.argv[1] == '--matches':
+    if sys.argv[1] in ('--matches', '--matches-folded'):
         profile = json.loads(Path(sys.argv[3]).read_text())
-        print(int(matches(Path(sys.argv[2]), profile)))
+        print(int(matches(Path(sys.argv[2]), profile, sys.argv[1] == '--matches-folded')))
     else:
         overlay(Path(sys.argv[1]), Path(sys.argv[2]))

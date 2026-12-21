@@ -10,10 +10,20 @@ for xbe in default.xbe sc3.xbe; do
 done
 SDK_REV=$(sed -n 's/.*GIT_TAG \([a-f0-9]\{40\}\)).*/\1/p' "$REPO/switch/tools/recompiler.cmake")
 [ ${#SDK_REV} -eq 40 ] || { echo "no pinned SDK commit (GIT_TAG) in switch/tools/recompiler.cmake"; exit 1; }
+# Optional Linux tool from the recompiler fork. Leave the normal image and
+# its dependencies unchanged for builds without stack folding.
+stack_args=()
+if [[ ${CT_STACK_FOLD:-0} != 0 ]]; then
+    [[ -f ${CT_STACK_TOOL:-} && -x $CT_STACK_TOOL ]] || {
+        echo "CT_STACK_FOLD needs CT_STACK_TOOL set to the Linux stack_fold binary" >&2
+        exit 1
+    }
+    stack_args=(-v "$(realpath "$CT_STACK_TOOL"):/opt/stack_fold:ro" -e CT_STACK_TOOL=/opt/stack_fold -e CT_STACK_FOLD)
+fi
 IMAGE=chaostheory-nx-builder:${SDK_REV:0:12}
 docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build -t "$IMAGE" --build-arg SDK_REV="$SDK_REV" -f "$REPO/docker/Dockerfile" "$REPO"
-docker run --rm -u "$(id -u):$(id -g)" -v "$REPO:/work" \
-    -e CT_HOT -e MESH_CULL -e SDK_REV="$SDK_REV" -e DEBUG -e PROFILE -e PROF -e RENDER_THREAD -e JOBS -e EXTRA_CXXFLAGS "$IMAGE" bash -c '
+docker run --rm "${stack_args[@]}" -u "$(id -u):$(id -g)" -v "$REPO:/work" \
+    -e CT_HOT -e CT_NARROW_CALLS -e CT_PACK_BINDINGS -e MESH_SUBMIT -e MESH_CULL -e SDK_REV="$SDK_REV" -e DEBUG -e PROFILE -e PROF -e RENDER_THREAD -e JOBS -e EXTRA_CXXFLAGS "$IMAGE" bash -c '
     set -e
     # the recompiler config, written once from default.xbe (switch/symbols.sh); hand edits to it are kept
     [ -f config/game.toml ] && [ -f config/sc3.toml ] || switch/symbols.sh -s /opt/xbe-sdk

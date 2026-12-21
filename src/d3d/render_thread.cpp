@@ -57,6 +57,31 @@ constexpr uint32_t kHeaderRing = 1u << 20;  // guest memory for header copies; a
 constexpr uint32_t kPlain = 0, kChecked = 1u << 30, kVerified = 2u << 30, kHeaders = 3u << 30, kKind = 3u << 30;
 // the header fields of State: textures, palettes, streams, render target and depth
 constexpr size_t kSlots = 26;
+#if defined(__SWITCH__) && CT_PACK_BINDINGS
+// The header mask and Resolve reconstruct every resource pointer. Keep
+// strides even for unbound streams, plus both complete target descriptors.
+struct PackedBindings {
+    uint32_t strides[16];
+    Surface rt, zs;
+};
+static_assert(sizeof(PackedBindings) == 96);
+static_assert(sizeof(State::Stream) == 8 && offsetof(State::Stream, stride) == 4);
+static_assert(sizeof(State::streams) == 128 && sizeof(State::textures) == 16 && sizeof(State::palettes) == 16);
+
+static inline void UnpackBindings(State& state, const uint8_t* src) {
+    state.textures.fill(0);
+    state.palettes.fill(0);
+    for (size_t i = 0; i < 16; i += 4) {
+        uint32x4_t strides;
+        std::memcpy(&strides, src + i * 4, sizeof(strides));
+        const uint32x4_t zero = vdupq_n_u32(0);
+        const uint32x4_t streams[2] = {vzip1q_u32(zero, strides), vzip2q_u32(zero, strides)};
+        std::memcpy(state.streams.data() + i, streams, sizeof(streams));
+    }
+    std::memcpy(&state.rt, src + offsetof(PackedBindings, rt), sizeof(Surface));
+    std::memcpy(&state.zs, src + offsetof(PackedBindings, zs), sizeof(Surface));
+}
+#endif
 constexpr uint32_t kSlotBytes = 4 + kHeaderBytes;  // the guest header, its bytes
 
 enum class WaitFor : uint8_t { ReadBack, Resource, Fence, Flush, Copy, Frame, Count };
@@ -1092,9 +1117,15 @@ private:
         static_assert(sizeof(State::Stream) == 8 && offsetof(State::Stream, vb) == 0);
         const uint32x4_t bits = {1, 2, 4, 8};
         auto present = [](uint32x4_t x) { return vtstq_u32(x, x); };
+#if CT_PACK_BINDINGS
+        PackedBindings packed;
+#endif
         auto streams = [&](unsigned i) {
             uint32x4_t pair[2];
             std::memcpy(pair, s.streams.data() + i, sizeof(pair));
+#if CT_PACK_BINDINGS
+            vst1q_u32(packed.strides + i, vuzp2q_u32(pair[0], pair[1]));
+#endif
             return present(vuzp1q_u32(pair[0], pair[1]));
         };
         uint32x4_t v = present(vld1q_u32(s.textures.data())) & bits;
@@ -1104,6 +1135,13 @@ private:
         v |= streams(8) & (bits << 16);
         v |= streams(12) & (bits << 20);
         uint32_t mask = vaddvq_u32(v) | (uint32_t(s.rt.header != 0) << 24) | (uint32_t(s.zs.header != 0) << 25);
+#if CT_PACK_BINDINGS
+        packed.rt = s.rt;
+        packed.zs = s.zs;
+        uint32_t n = uint32_t(__builtin_popcount(mask));
+        if (stats_) header_lookups_ += n;
+        uint8_t* to = cur_->bytes.Grow(12 + sizeof(PackedBindings) + n * kSlotBytes);
+#else
         // Reserve all three records together and keep the same wire format.
         constexpr uint32_t bindings = offsetof(State, textures), targets = offsetof(State, rt);
         constexpr uint32_t bindingBytes = offsetof(State, index_buffer) - bindings;
@@ -1118,6 +1156,7 @@ private:
         std::memcpy(to, second, 8);
         std::memcpy(to + 8, now + targets, targetBytes);
         to += 8 + targetBytes;
+#endif
 #else
         Emit(now, At(s, &s.textures), At(s, &s.index_buffer) - At(s, &s.textures));
         Emit(now, At(s, &s.rt), 2 * sizeof(Surface));
@@ -1135,9 +1174,16 @@ private:
         if (stats_) header_lookups_ += n;
         uint8_t* to = cur_->bytes.Grow(12 + n * kSlotBytes);
 #endif
+#if defined(__SWITCH__) && CT_PACK_BINDINGS
+        uint32_t head[3] = {kHeaders, 4 + uint32_t(sizeof(PackedBindings)) + n * kSlotBytes, mask};
+        std::memcpy(to, head, 12);
+        std::memcpy(to + 12, &packed, sizeof(packed));
+        to += 12 + sizeof(packed);
+#else
         uint32_t head[3] = {kHeaders, 4 + n * kSlotBytes, mask};
         std::memcpy(to, head, 12);
         to += 12;
+#endif
         const uint64_t id = cur_->id;
         for (; mask; mask &= mask - 1, to += kSlotBytes) {
             const uint32_t slot = uint32_t(__builtin_ctz(mask));
@@ -1475,6 +1521,10 @@ private:
         uint32_t mask;
         std::memcpy(&mask, p, 4);
         p += 4;
+#if defined(__SWITCH__) && CT_PACK_BINDINGS
+        UnpackBindings(state_, p);
+        p += sizeof(PackedBindings);
+#endif
         for (; mask; mask &= mask - 1, p += kSlotBytes) {
             uint32_t header;
             std::memcpy(&header, p, 4);

@@ -85,13 +85,19 @@ SRC="$(ls "$RT"/*/*.cpp | grep -Ev "/runtime/app/|/core/input.cpp|/gpu/(backend_
      $(ls "$SW"/*.cpp) $(ls "$DK"/*.cpp)"
 objs=(); compile_jobs=()
 for f in $SRC; do
-    o=$HOST/$(echo "${f#/}" | tr / _ | sed 's/\.cpp$/.o/'); objs+=("$o")
+    o=$HOST/$(echo "${f#/}" | tr / _ | sed 's/\.cpp$/.o/')
+    extra=""
+    if [[ $f == "$REPO/src/d3d/render_thread.cpp" && ${CT_PACK_BINDINGS:-0} == 1 ]]; then
+        o=${o%.o}-packed.o
+        extra="-DCT_PACK_BINDINGS=1"
+    fi
+    objs+=("$o")
     # headers of this renderer count for its own sources
     if [ -s "$o" ] && [ "$o" -nt "$f" ]; then
         case $f in "$DK"/*) [ -z "$(find "$DK" -name '*.h' -newer "$o")" ] && continue ;; *) continue ;; esac
     fi
     echo "compile ${f#$REPO/}"
-    extra=""; case $f in */shader_cache.cpp) extra=$UAMINC ;; esac
+    case $f in */shader_cache.cpp) extra=$UAMINC ;; esac
     ( $GXX $HOSTINC $extra -c "$f" -o "$o.tmp" && mv "$o.tmp" "$o" ) &
     compile_jobs+=("$!")
     [ "$(jobs -r | wc -l)" -ge "$JOBS" ] && wait -n
@@ -112,15 +118,38 @@ link_image() {
     -L"$NX/lib" -ldeko3d -lnx -o "$1"
 }
 
+# CT_STACK_FOLD=1 or 2 needs an SDK with tools/recomp/stack_fold.rs or a prebuilt
+# CT_STACK_TOOL. Only the profiled disp_fold translation has the required ABI.
+stack_fold=${CT_STACK_FOLD:-0}
+stack_options=()
+case $stack_fold in
+    0|1) ;;
+    2) stack_options+=(--extended) ;;
+    *) echo "CT_STACK_FOLD must be 0, 1 or 2" >&2; exit 1 ;;
+esac
 hot_calls=0
 if [[ $IMAGE == sc3 && ${CT_HOT:-1} == 1 && -f "$GEN/x86_recomp.hot.0.cpp" ]]; then
     # Guarded direct calls bypass the SDK wrappers used to count and audit indirect calls.
     if [[ $COMMON == *-DXBE_CHECK_GUEST_ABI* || $COMMON == *-DX86_ICALL_STATS* ]]; then
         echo "Dispatch instrumentation enabled, keeping original calls"
     else
-        hot_calls=$(python3 -B "$REPO/switch/tools/sc3_config.py" --matches "$GEN" "$REPO/config/sc3-indirect.json")
+        match=--matches
+        if [[ $stack_fold != 0 || ${MESH_SUBMIT:-0} == 1 ]]; then match=--matches-folded; fi
+        hot_calls=$(python3 -B "$REPO/switch/tools/sc3_config.py" "$match" "$GEN" "$REPO/config/sc3-indirect.json")
         if [ "$hot_calls" = 0 ]; then echo "Custom translation, keeping original calls"; fi
     fi
+fi
+if [[ ${MESH_SUBMIT:-0} == 1 && ( $hot_calls == 0 || ${CT_NARROW_CALLS:-0} == 1 ) ]]; then
+    echo "MESH_SUBMIT requires the profiled SC3 disp_fold translation and CT_NARROW_CALLS=0" >&2
+    exit 1
+fi
+if [[ ${CT_NARROW_CALLS:-0} == 1 && $hot_calls == 0 ]]; then
+    echo "CT_NARROW_CALLS requires the profiled SC3 translation with CT_HOT=1" >&2
+    exit 1
+fi
+if [[ $stack_fold != 0 && $hot_calls == 0 ]]; then
+    echo "CT_STACK_FOLD requires the profiled SC3 disp_fold translation with CT_HOT=1" >&2
+    exit 1
 fi
 if [[ ${MESH_CULL:-0} == 1 && $hot_calls == 0 ]]; then
     echo "MESH_CULL requires the standard SC3 hot call pass without dispatch instrumentation." >&2
@@ -134,16 +163,27 @@ if [ "$hot_calls" = 1 ]; then
     link_image "$ESPDIR/baseline.elf"
     esp_tool=(python3 "$REPO/switch/tools/pass_esp.py" "$GEN" "$ESPDIR" --nm "$A64/bin/aarch64-none-elf-nm")
     if [ "${MESH_CULL:-0}" = 1 ]; then esp_tool+=(--mesh-cull); fi
+    if [[ ${CT_NARROW_CALLS:-0} == 1 ]]; then esp_tool+=(--narrow-calls); fi
+    if [[ ${MESH_SUBMIT:-0} == 1 ]]; then esp_tool+=(--mesh-submit); fi
     esp_tool+=(--inline-leaves --indirect-profile "$REPO/config/sc3-indirect.json")
     "${esp_tool[@]}" "$ESPDIR/baseline.elf"
+    hotdir=$ESPDIR
+    if [[ $stack_fold != 0 ]]; then
+        hotdir=$ESPDIR/stack-$stack_fold
+        tool=${CT_STACK_TOOL:-$ESPDIR/stack_fold}
+        if [[ -z ${CT_STACK_TOOL:-} ]]; then
+            rustc --edition=2021 -O "$SDK/tools/recomp/stack_fold.rs" -o "$tool"
+        fi
+        "$tool" "${stack_options[@]}" --disp-fold "$hotdir" "$ESPDIR"/x86_recomp.hot.*.cpp
+    fi
     hot=()
     for i in "${!generated[@]}"; do
         name=${generated[i]##*/}
         case "$name" in
             x86_recomp.hot.*.o)
                 [ -f "$GEN/${name%.o}.cpp" ] || { echo "stale hot object $name" >&2; exit 1; }
-                hot+=("$ESPDIR/${name%.o}.cpp")
-                generated[i]=$ESPDIR/$name ;;
+                hot+=("$hotdir/${name%.o}.cpp")
+                generated[i]=$hotdir/$name ;;
         esac
     done
     printf '%s\0' "${hot[@]}" | xargs -0 -P "$JOBS" -n1 sh -ec '
