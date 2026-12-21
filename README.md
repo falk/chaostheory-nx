@@ -80,6 +80,7 @@ You can put lines of the form `NAME=value` in `sdmc:/switch/chaostheory/env.txt`
 | `CT_DIAG_MAGENTA=1` | Every fragment and clear in magenta: tells missing geometry from colour or presentation |
 | `XBE_PIN=guest[:<core>]\|split[:<core>[,<prio>]]\|off` | Guest thread placement: guest (default, core 1) runs every guest thread on one core; split runs the game thread alone on its core and the others on the rest; off leaves libnx's placement |
 | `XBE_PRIO=sliced\|xbox\|off` | Guest thread priorities: sliced (default) keeps Xbox priorities above normal and time-slices normal and below, as the Xbox does; xbox runs each at its own level without time slices; off puts all at one level |
+| `XBE_MEM_BLOCKS=0` | Map guest memory in 1 MB chunks, mostly on 4 KB pages, in place of the default 2 MB blocks (a few MB less memory, more CPU time per frame) |
 | `XBE_PAD_SCRIPT=<file>` | Scripted presses on port 0 (`switch/headless/switch_input.cpp`), for runs with no controller |
 | `XBE_THREAD_DUMP=<n>` | Every n seconds, each guest thread's call site and the code addresses on its stack |
 

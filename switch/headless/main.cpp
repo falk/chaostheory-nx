@@ -119,6 +119,9 @@ int main(int argc, char** argv) {
     // equal Xbox priorities time sliced, as the Xbox does: the save worker otherwise holds the core from the game
     // thread (a mission's first autosave took 46 s)
     setenv("XBE_PRIO", "sliced", 0);
+    // guest memory in 2 MB blocks: the default lands most of it on 4 KB pages, whose TLB misses cost the game thread
+    // 0.5 to 0.8 ms a frame in Lighthouse on the Lite. XBE_MEM_BLOCKS=0 restores those
+    setenv("XBE_MEM_BLOCKS", "1", 0);
     chdir(kRoot);
     std::string game = std::string(kRoot) + "/game";
     setenv("GAME_DIR", game.c_str(), 1);
