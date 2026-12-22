@@ -46,9 +46,32 @@ def matches(generated, profile, folded_only=False):
     return digest.hexdigest() in (profile['hot_sha256'], profile.get('folded_hot_sha256'))
 
 
+def recognized(source):
+    # The US single-player executable the profile was measured on.
+    if not source.is_file():
+        return False
+    xbe = tomllib.loads(source.read_text()).get('xbe', {})
+    return xbe.get('title') == 0x55530038 and xbe.get('entry') == 0x2D0CD
+
+
+def check(generated, profile, source, folded_only=False, allow_custom=False):
+    # An SDK update can change the function map while the hot code stays the
+    # same. Dropping the optimizations silently would look like a slowdown.
+    found = matches(generated, profile, folded_only)
+    if not found and recognized(source) and not allow_custom:
+        mapping = hashlib.sha256((generated / 'x86_func_mapping.cpp').read_bytes()).hexdigest()
+        raise SystemExit(
+            'The SC3 translation does not match config/sc3-indirect.json, so the hot call pass cannot run '
+            f'(function map {mapping}).\nAfter an SDK update, check the hot partitions and update the hashes. '
+            'For a custom translation, set CT_ALLOW_CUSTOM=1 to build without the pass.')
+    return found
+
+
 if __name__ == '__main__':
     if sys.argv[1] in ('--matches', '--matches-folded'):
         profile = json.loads(Path(sys.argv[3]).read_text())
-        print(int(matches(Path(sys.argv[2]), profile, sys.argv[1] == '--matches-folded')))
+        source = Path(sys.argv[3]).with_name('sc3.toml')
+        print(int(check(Path(sys.argv[2]), profile, source, sys.argv[1] == '--matches-folded',
+                        os.getenv('CT_ALLOW_CUSTOM') == '1')))
     else:
         overlay(Path(sys.argv[1]), Path(sys.argv[2]))

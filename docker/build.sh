@@ -23,7 +23,7 @@ fi
 IMAGE=chaostheory-nx-builder:${SDK_REV:0:12}
 docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build -t "$IMAGE" --build-arg SDK_REV="$SDK_REV" -f "$REPO/docker/Dockerfile" "$REPO"
 docker run --rm "${stack_args[@]}" -u "$(id -u):$(id -g)" -v "$REPO:/work" \
-    -e CT_HOT -e CT_NARROW_CALLS -e CT_PACK_BINDINGS -e MESH_SUBMIT -e MESH_CULL -e SDK_REV="$SDK_REV" -e DEBUG -e PROFILE -e PROF -e RENDER_THREAD -e JOBS -e EXTRA_CXXFLAGS "$IMAGE" bash -c '
+    -e CT_HOT -e CT_ALLOW_CUSTOM -e CT_NARROW_CALLS -e CT_PACK_BINDINGS -e MESH_SUBMIT -e MESH_CULL -e SDK_REV="$SDK_REV" -e DEBUG -e PROFILE -e PROF -e RENDER_THREAD -e JOBS -e EXTRA_CXXFLAGS "$IMAGE" bash -c '
     set -e
     # the recompiler config, written once from default.xbe (switch/symbols.sh); hand edits to it are kept
     [ -f config/game.toml ] && [ -f config/sc3.toml ] || switch/symbols.sh -s /opt/xbe-sdk

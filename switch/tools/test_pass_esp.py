@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sc3_config import matches
+from sc3_config import check, matches
 from pass_esp import (BODY, MESH_DRAW, MESH_TARGETS, add_mesh_cull, declaration, guard_indirect,
                       inline_leaves, native_sections,
                       narrow_guard, specialize_array, specialize_slots, transform, weak_aliases)
@@ -123,6 +123,20 @@ class PassEsp(unittest.TestCase):
                 for pc in sites:
                     self.assertNotIn('X86_MEM32(x86_esp - 4)', changed[pc])
                     self.assertIn(dispatch, changed[pc])
+
+    def test_mismatch_stops_only_the_profiled_game(self):
+        profile = {'mapping_sha256': 'a', 'fresh_mapping_sha256': 'b', 'hot_sha256': 'c'}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'x86_func_mapping.cpp').write_bytes(b'other')
+            source = root / 'sc3.toml'
+            self.assertFalse(check(root, profile, source))
+            source.write_text('[xbe]\ntitle = 0x55530038\nentry = 0x1000\n')
+            self.assertFalse(check(root, profile, source))
+            source.write_text('[xbe]\ntitle = 0x55530038\nentry = 0x2D0CD\n')
+            with self.assertRaises(SystemExit):
+                check(root, profile, source)
+            self.assertFalse(check(root, profile, source, allow_custom=True))
 
     def test_profile_identity(self):
         def sha(data):

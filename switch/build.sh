@@ -4,6 +4,7 @@
 #      default.nro, the boot logos and versus, not part of it); generated/<image>
 #   -s SDK folder (default pinned fork)   -g generated code (default generated/<image>)   -o out folder (default out/switch-deko)
 #   CT_HOT=0: disable the SC3 hot call pass (also pass to switch/recomp.sh to reset layout)
+#   CT_ALLOW_CUSTOM=1: build the US game without that pass when its translation differs from the profiled one
 #   MESH_CULL=1: experimental static mesh culling for the profiled primary pass
 #   PROF=0: without the console profiler (in by default, idle unless CT_PROF=1 is passed)
 #   RENDER_THREAD=1: the renderer on a thread of its own (src/d3d/render_thread.cpp), else on the title's D3D thread
