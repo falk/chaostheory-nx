@@ -86,6 +86,10 @@ void userAppExit(void) {
 
 }  // extern "C"
 
+namespace platform {
+void ReportCodeBlocks();  // code_blocks.cpp
+}
+
 int main(int argc, char** argv) {
     std::set_terminate([] {
         try {
@@ -135,6 +139,7 @@ int main(int argc, char** argv) {
     LOGI("chaostheory: %s, log %s", game.c_str(), g_sockets ? "over nxlink" : "to the debug output");
     const bool stats = perfstats::Enabled();
     if (stats) platform::ReportClocks();
+    platform::ReportCodeBlocks();
     input::Init();
     app::Load();
     if (app::kGame.init) app::kGame.init();

@@ -114,7 +114,7 @@ for f in "$GEN"/x86_func_mapping.cpp "$GEN"/x86_recomp.*.cpp; do
 done
 link_image() {
     "$A64/bin/aarch64-none-elf-g++" -specs="$NX/switch.specs" -g -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE \
-    -Wl,--gc-sections -Wl,--wrap=__cxa_throw -Wl,--wrap=threadCreate -Wl,--wrap=threadClose -Wl,--wrap=dkMemBlockCreate -Wl,--wrap=_ZN6kernel8RelaunchEPKc -Wl,--wrap=_ZN6kernel8ShutdownEi -Wl,-Map,"$OUT/$NAME.map" "${objs[@]}" "${generated[@]}" "$UAM/libuam.a" \
+    -Wl,--gc-sections -Wl,--wrap=__nx_dynamic -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=__cxa_throw -Wl,--wrap=threadCreate -Wl,--wrap=threadClose -Wl,--wrap=dkMemBlockCreate -Wl,--wrap=_ZN6kernel8RelaunchEPKc -Wl,--wrap=_ZN6kernel8ShutdownEi -Wl,-Map,"$OUT/$NAME.map" "${objs[@]}" "${generated[@]}" "$UAM/libuam.a" \
     -L"$DEVKITPRO/portlibs/switch/lib" -lavcodec -lswresample -lavutil -ldav1d -lz \
     -L"$NX/lib" -ldeko3d -lnx -o "$1"
 }
